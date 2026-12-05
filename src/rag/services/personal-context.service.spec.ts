@@ -1,4 +1,4 @@
-import { describeInvestment, describeLoan, installmentsPaid } from './personal-context.service';
+import { describeInvestment, describeLoan, installmentsPaid, PersonalContextService } from './personal-context.service';
 import { InvestmentType, LoanStatus, LoanType } from '../../database/enums';
 
 const now = new Date(2026, 8, 30, 12); // 30 Sep 2026, local time
@@ -90,5 +90,37 @@ describe('personal context formatting', () => {
     );
     expect(line).toContain('invested ₹1,00,000');
     expect(line).toContain('matured on');
+  });
+});
+
+describe('personal context figures', () => {
+  it('shows what is still outstanding after repayments', () => {
+    const line = describeLoan(
+      { name: 'Car', type: LoanType.TAKEN, principal: 500000, total: 500000, interestRate: 0, repaymentDate: null,
+        status: LoanStatus.ACTIVE, notes: null, repayments: [{ id: 'r1', date: '2026-08-01', amount: 300000 }] } as any,
+      1,
+      now,
+    );
+    expect(line).toContain('still outstanding ₹2,00,000');
+  });
+
+  it('averages completed months only and labels the current month as partial, in IST', async () => {
+    const summary = (month: string, spend: number, income: number) =>
+      ({ month, totalExpenses: spend, totalIncome: income, byCategory: [] });
+    const data: Record<string, any> = {
+      '2026-12': summary('2026-12', 4000, 0),
+      '2026-11': summary('2026-11', 40000, 90000),
+      '2026-10': summary('2026-10', 38000, 90000),
+    };
+    const service = new PersonalContextService(
+      { getSummary: async (_: string, m: string) => data[m] ?? summary(m, 0, 0) } as any,
+      { find: async () => [{ name: 'HDFC Card', type: 'credit_card', currentBalance: 30000, creditLimit: 100000, accountNumberLast4: '1234' }] } as any,
+    );
+    // 1 Dec 2026, 02:00 IST is still 30 Nov in UTC.
+    const text = await service.build('u1', new Date('2026-11-30T20:30:00Z'));
+    expect(text).toContain('Today is 2026-12-01.');
+    expect(text).toContain('2026-12 (month to date');
+    expect(text).toContain('Average over the last 2 completed month(s): spend ₹39,000/month, income ₹90,000/month');
+    expect(text).toContain('outstanding owed ₹30,000');
   });
 });

@@ -8,22 +8,27 @@ import { LoanStatus, LoanType, InvestmentType } from '../../database/enums';
 import { ExpensesService } from '../../expenses/expenses.service';
 import { LoansService } from '../../loans/loans.service';
 import { InvestmentsService } from '../../investments/investments.service';
+import { istDateOf, istMonthOf } from '../../utils/ledger';
+import { outstanding, nextDueRow } from '../../loans/emi';
 
 /** Max items listed per section; the rest are summarised in one line. */
 export const MAX_ITEMS_PER_SECTION = 25;
 
 const inr = (n: number) => `₹${Math.round(n).toLocaleString('en-IN')}`;
-const day = (d: Date | string | null | undefined) => (d ? new Date(d).toISOString().substring(0, 10) : null);
+/** IST calendar day: users are in India, the server runs in UTC. */
+const day = (d: Date | string | null | undefined) => (d ? istDateOf(d) : null);
 const DAY_MS = 24 * 60 * 60 * 1000;
 
-function startOfToday(now: Date): Date {
-  const t = new Date(now);
-  t.setHours(0, 0, 0, 0);
-  return t;
+/** Whole IST calendar days from [from] to [to]. */
+function daysBetween(from: Date, to: Date): number {
+  return Math.round((Date.parse(istDateOf(to)) - Date.parse(istDateOf(from))) / DAY_MS);
 }
 
-function daysBetween(from: Date, to: Date): number {
-  return Math.round((startOfToday(to).getTime() - startOfToday(from).getTime()) / DAY_MS);
+/** "YYYY-MM" of the IST month [back] months before the one containing [now]. */
+function istMonthBefore(now: Date, back: number): string {
+  const [y, m] = istMonthOf(now).split('-').map(Number);
+  const d = new Date(Date.UTC(y, m - 1 - back, 1));
+  return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}`;
 }
 
 /** Whole months from [start] to [now], counting the start month as the first installment. */
@@ -40,6 +45,18 @@ export function describeLoan(loan: Loan, index: number, now: Date): string {
     `principal ${inr(loan.principal)}`,
     `total to repay ${inr(loan.total)}`,
   ];
+  // What is left after logged repayments; quoting the full total after the
+  // user had repaid most of it was wrong.
+  const left = Math.max(0, outstanding(loan as any));
+  if (left !== (loan.total || loan.principal)) parts.push(`still outstanding ${inr(left)}`);
+  if (loan.isEmi && loan.emiAmount) {
+    parts.push(`EMI ${inr(loan.emiAmount)}/month${loan.tenureMonths ? ` for ${loan.tenureMonths} months` : ''}`);
+    const next = nextDueRow(loan as any);
+    if (next) {
+      const d = daysBetween(now, new Date(`${next.dueDate}T12:00:00+05:30`));
+      parts.push(`next EMI ${next.dueDate} (${d < 0 ? `${-d} days overdue` : d === 0 ? 'due today' : `due in ${d} days`})`);
+    }
+  }
   if (loan.interestRate) parts.push(`interest ${loan.interestRate}% p.a.`);
   if (loan.repaymentDate) {
     const due = new Date(loan.repaymentDate);
@@ -117,20 +134,22 @@ export class PersonalContextService {
   }
 
   private async expensesSection(userId: string, now: Date): Promise<string> {
-    const months: string[] = [];
-    for (let i = 0; i < 3; i++) {
-      const d = new Date(now.getFullYear(), now.getMonth() - i, 1);
-      months.push(`${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`);
-    }
+    // Current IST month (partial) plus the three before it.
+    const months = [0, 1, 2, 3].map((i) => istMonthBefore(now, i));
+    const currentMonth = months[0];
     const summaries = (
       await Promise.all(months.map((m) => this.expensesService.getSummary(userId, m).catch(() => null)))
-    ).filter((s): s is NonNullable<typeof s> => s !== null && s.totalExpenses > 0);
+    ).filter((s): s is NonNullable<typeof s> => s !== null && (s.totalExpenses > 0 || s.totalIncome > 0));
 
     if (summaries.length === 0) {
-      return 'Expenses Summary: No positive expense records found in database.';
+      return 'Income & Expenses: No transactions recorded yet.';
     }
 
-    const total = summaries.reduce((s, m) => s + m.totalExpenses, 0);
+    // Averages use completed months only: mixing in a few days of the
+    // current month dragged the "monthly average" far below reality.
+    const complete = summaries.filter((s) => s.month !== currentMonth);
+    const avgOf = (pick: (s: (typeof summaries)[number]) => number) =>
+      complete.reduce((t, s) => t + pick(s), 0) / Math.max(1, complete.length);
     const lines = summaries.map((s) => {
       const top = (s.byCategory || [])
         .slice(0, 5)
@@ -142,11 +161,14 @@ export class PersonalContextService {
           return `${c.category}: ${inr(c.total)}${subs ? ` (${subs})` : ''}`;
         })
         .join('; ');
-      return `- ${s.month}: Total Spend ${inr(s.totalExpenses)} (Top Categories: ${top || 'None'})`;
+      const label = s.month === currentMonth ? `${s.month} (month to date, up to ${day(now)})` : s.month;
+      return `- ${label}: Spend ${inr(s.totalExpenses)}, Income ${inr(s.totalIncome)} (Top spend categories: ${top || 'None'})`;
     });
     return [
-      'Expenses Summary:',
-      `- Overall 3-Month Average Spend: ${inr(total / summaries.length)}/month`,
+      'Income & Expenses (transfers between own accounts and card bill payments are excluded):',
+      complete.length
+        ? `- Average over the last ${complete.length} completed month(s): spend ${inr(avgOf((s) => s.totalExpenses))}/month, income ${inr(avgOf((s) => s.totalIncome))}/month`
+        : '- No completed month on record yet; only the current month has data.',
       '- Monthly Breakdowns:',
       ...lines,
     ].join('\n');
@@ -160,8 +182,9 @@ export class PersonalContextService {
 
     if (all.length === 0) return 'Loans: No loans recorded.';
 
-    const owed = open.filter((l) => l.type === LoanType.TAKEN).reduce((s, l) => s + l.total, 0);
-    const receivable = open.filter((l) => l.type === LoanType.GIVEN).reduce((s, l) => s + l.total, 0);
+    const left = (l: Loan) => Math.max(0, outstanding(l as any));
+    const owed = open.filter((l) => l.type === LoanType.TAKEN).reduce((s, l) => s + left(l), 0);
+    const receivable = open.filter((l) => l.type === LoanType.GIVEN).reduce((s, l) => s + left(l), 0);
 
     // Soonest (or most overdue) repayment first; undated loans last.
     const sorted = [...open].sort((a, b) => {
@@ -217,8 +240,12 @@ export class PersonalContextService {
     const lines = accounts.slice(0, MAX_ITEMS_PER_SECTION).map((a) => {
       const last4 = a.accountNumberLast4 && a.accountNumberLast4 !== '0000' ? ` ••${a.accountNumberLast4}` : '';
       const limit = a.type === 'credit_card' && a.creditLimit ? `, credit limit ${inr(a.creditLimit)}` : '';
-      return `- ${a.name}${last4} (${a.type}): balance ${inr(a.currentBalance)}${limit}`;
+      // A card's balance is money owed, not money the user has.
+      if (a.type === 'credit_card') {
+        return `- ${a.name}${last4} (credit card): outstanding owed ${inr(a.currentBalance)}${limit}`;
+      }
+      return `- ${a.name}${last4} (${a.type}): balance ${inr(a.currentBalance)}`;
     });
-    return ['Accounts (balances as tracked in the app):', ...lines].join('\n');
+    return ['Accounts (as tracked in the app; credit card amounts are debt, not available money):', ...lines].join('\n');
   }
 }

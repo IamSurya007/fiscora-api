@@ -28,12 +28,21 @@ export class RagController {
       : null;
     const history = conversation ? await this.chatHistory.recentTurns(conversation.id) : [];
 
-    // A follow-up like "and the second one?" retrieves nothing on its own;
-    // include the previous question in the knowledge-base search.
+    // A follow-up like "and the second one?" retrieves nothing on its own, so
+    // short or referring questions also search with the previous question.
+    // Doing it for every question pulled in articles about the old topic.
     const lastUserQuestion = [...history].reverse().find((t) => t.role === 'user')?.content;
-    const searchQuery = lastUserQuestion ? `${lastUserQuestion}\n${dto.question}` : dto.question;
+    const isFollowUp =
+      dto.question.trim().split(/\s+/).length <= 6 ||
+      /\b(it|that|this|those|these|them|one|same|above|previous|more)\b/i.test(dto.question);
+    const searchQuery = lastUserQuestion && isFollowUp ? `${lastUserQuestion}\n${dto.question}` : dto.question;
 
-    const hits = await this.retrieval.retrieve(searchQuery, dto.categoryFilter);
+    // The knowledge base is optional: questions about the user's own money
+    // must still be answered when search is down.
+    const hits = await this.retrieval.retrieve(searchQuery, dto.categoryFilter).catch((err) => {
+      console.warn(`[RagController] Knowledge-base search failed: ${err?.message ?? err}`);
+      return [];
+    });
     const { fallback, ...response } = await this.generation.generate(dto.question, hits, userId, history);
 
     // Degraded answers (AI provider down, quota hit) are not kept in history.
