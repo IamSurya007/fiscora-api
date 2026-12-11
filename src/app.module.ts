@@ -26,6 +26,7 @@ import { BillsModule } from './bills/bills.module';
 import { InsightsModule } from './insights/insights.module';
 import { TaxModule } from './tax/tax.module';
 import { BusinessLedgerModule } from './business-ledger/business-ledger.module';
+import { databaseOptions } from './database/data-source';
 
 @Module({
   imports: [
@@ -53,13 +54,9 @@ import { BusinessLedgerModule } from './business-ledger/business-ledger.module';
       imports: [ConfigModule],
       inject: [ConfigService],
       useFactory: (config: ConfigService) => ({
-        type: 'postgres',
-        url: config.get<string>('DATABASE_URL'),
-        entities: [__dirname + '/**/*.entity{.ts,.js}'],
-        synchronize: true,
-        ssl: {
-          rejectUnauthorized: false,
-        },
+        ...databaseOptions(config.get<string>('DATABASE_URL')),
+        // Apply pending migrations on boot, before the app serves requests.
+        migrationsRun: true,
       }),
     }),
     ScheduleModule.forRoot(),

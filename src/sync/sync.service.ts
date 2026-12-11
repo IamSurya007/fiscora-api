@@ -1,6 +1,6 @@
 import { Injectable, BadRequestException } from '@nestjs/common';
 import { InjectDataSource, InjectRepository } from '@nestjs/typeorm';
-import { DataSource, Repository } from 'typeorm';
+import { DataSource, EntityManager, Repository } from 'typeorm';
 import { Expense } from '../database/entities/expense.entity';
 import { Loan } from '../database/entities/loan.entity';
 import { Investment } from '../database/entities/investment.entity';
@@ -17,6 +17,29 @@ import { currentIstMonth, istMonthOf } from '../utils/ledger';
 import { normalizeRepayments } from '../loans/emi';
 
 const iso = (d: unknown) => (d instanceof Date ? d.toISOString() : d);
+
+const ENTITY_CLASSES: Record<string, Function> = {
+  expense: Expense,
+  loan: Loan,
+  investment: Investment,
+  budget: Budget,
+  category_rule: CategoryRule,
+  account: Account,
+  category: Category,
+};
+
+/** JSON with object keys sorted, so equal jsonb values compare equal whatever their key order. */
+const stableStringify = (v: unknown): string => {
+  if (Array.isArray(v)) return `[${v.map(stableStringify).join(',')}]`;
+  if (v && typeof v === 'object') {
+    return `{${Object.keys(v)
+      .sort()
+      .filter((k) => (v as any)[k] !== undefined)
+      .map((k) => `${JSON.stringify(k)}:${stableStringify((v as any)[k])}`)
+      .join(',')}}`;
+  }
+  return JSON.stringify(v ?? null);
+};
 
 /** undefined stays undefined (field not sent); '' / null -> null; strings parsed. */
 const optNum = (v: unknown, parse: (s: string) => number): number | null | undefined => {
@@ -350,6 +373,14 @@ export class SyncService {
         continue;
       }
 
+      // jsonb columns (loan repayments, expense splits): two separate arrays
+      // are never ===, so compare their contents.
+      if ((serverVal && typeof serverVal === 'object') || (incomingVal && typeof incomingVal === 'object')) {
+        const norm = (v: unknown) => (Array.isArray(v) && v.length === 0 ? null : v);
+        if (stableStringify(norm(serverVal)) !== stableStringify(norm(incomingVal))) return true;
+        continue;
+      }
+
       if (serverVal !== incomingVal) {
         if (!serverVal && !incomingVal) continue;
         if (typeof serverVal === 'number' && typeof incomingVal === 'number') {
@@ -368,6 +399,7 @@ export class SyncService {
    * their "Adjust balance" keeps working.
    */
   private async applyLegacyBalance(
+    manager: EntityManager,
     entityType: string,
     userId: string,
     payload: any,
@@ -377,7 +409,7 @@ export class SyncService {
     if (entityType !== 'account' || mapped.openingBalance !== undefined) return;
     const target = typeof payload?.currentBalance === 'string' ? parseFloat(payload.currentBalance) : payload?.currentBalance;
     if (typeof target !== 'number' || !Number.isFinite(target)) return;
-    mapped.openingBalance = await openingForTarget(this.expenseRepo, userId, {
+    mapped.openingBalance = await openingForTarget(manager.getRepository(Expense), userId, {
       id: account.id ?? '',
       clientId: account.clientId ?? null,
       type: (mapped.type ?? account.type ?? 'bank') as any,
@@ -438,8 +470,9 @@ export class SyncService {
     return record;
   }
 
-  private async ensureAccountExists(userId: string, accountId: string): Promise<boolean> {
-    const existing = await this.accountRepo.findOne({
+  private async ensureAccountExists(manager: EntityManager, userId: string, accountId: string): Promise<boolean> {
+    const accountRepo = manager.getRepository(Account);
+    const existing = await accountRepo.findOne({
       where: [
         { id: accountId, userId },
         { clientId: accountId, userId },
@@ -448,8 +481,8 @@ export class SyncService {
     if (existing) return true;
 
     if (accountId === 'default_bank') {
-      const defaultAcc = this.accountRepo.create({
-        id: await ownAccountId(this.accountRepo, userId, 'default_bank'),
+      const defaultAcc = accountRepo.create({
+        id: await ownAccountId(accountRepo, userId, 'default_bank'),
         clientId: 'default_bank',
         userId,
         name: 'Default Bank Account',
@@ -461,7 +494,7 @@ export class SyncService {
         version: 1,
         isDeleted: false,
       });
-      await this.accountRepo.save(defaultAcc);
+      await accountRepo.save(defaultAcc);
       return true;
     }
     return false;
@@ -479,17 +512,35 @@ export class SyncService {
   }
 
   async processBatch(userId: string, entityType: string, operations: any[]): Promise<any[]> {
-    const repo = this.getRepository(entityType);
+    this.getRepository(entityType); // rejects unknown entity types
+    const entityClass = ENTITY_CLASSES[entityType];
 
     // Serialise batches per user + entity type. Two overlapping batches with
     // the same clientId (retry racing the original request) could otherwise
     // both miss `findExistingRecord` and insert duplicate rows. The lock is
-    // released when the (otherwise empty) transaction ends.
+    // released when the transaction ends.
+    //
+    // Every read and write runs on the transaction's own connection. Using the
+    // injected repositories here would take a second pooled connection while
+    // this one is held, and enough concurrent batches would exhaust the pool.
     const results: any[] = await this.dataSource.transaction(async (manager) => {
       await manager.query('SELECT pg_advisory_xact_lock(hashtext($1))', [`sync:${userId}:${entityType}`]);
+      const repo = manager.getRepository(entityClass);
       const out: any[] = [];
       for (const op of operations) {
-        out.push(await this.processOperation(repo, userId, entityType, op));
+        // A failed statement aborts the whole Postgres transaction. The
+        // savepoint confines it to this op: it is rejected, the rest apply.
+        await manager.query('SAVEPOINT sync_op');
+        try {
+          out.push(await this.processOperation(manager, repo, userId, entityType, op));
+          await manager.query('RELEASE SAVEPOINT sync_op');
+        } catch (err) {
+          await manager.query('ROLLBACK TO SAVEPOINT sync_op');
+          console.error(
+            `Sync ${entityType} ${op?.operationType} ${op?.clientId} rejected: ${(err as Error)?.message ?? err}`,
+          );
+          out.push({ clientId: op?.clientId, status: 'rejected' });
+        }
       }
       return out;
     });
@@ -522,7 +573,13 @@ export class SyncService {
     }
   }
 
-  private async processOperation(repo: Repository<any>, userId: string, entityType: string, op: any): Promise<any> {
+  private async processOperation(
+    manager: EntityManager,
+    repo: Repository<any>,
+    userId: string,
+    entityType: string,
+    op: any,
+  ): Promise<any> {
     const { clientId, operationType, clientVersion, payload } = op;
     if (!clientId) {
       return { clientId, status: 'rejected' };
@@ -530,132 +587,127 @@ export class SyncService {
 
     if (entityType === 'expense' && (operationType === 'CREATE' || operationType === 'UPDATE')) {
       const targetAccountId = payload?.accountId || 'default_bank';
-      const validAccount = await this.ensureAccountExists(userId, targetAccountId);
+      const validAccount = await this.ensureAccountExists(manager, userId, targetAccountId);
       if (!validAccount) {
         return { clientId, status: 'rejected' };
       }
     }
 
-    try {
-      const existing = await this.findExistingRecord(repo, entityType, userId, clientId, payload);
+    const existing = await this.findExistingRecord(repo, entityType, userId, clientId, payload);
 
-      if (operationType === 'CREATE') {
-        if (!existing) {
-          const mapped = await this.mapForInsert(repo, entityType, userId, payload);
-          await this.applyLegacyBalance(entityType, userId, payload, mapped, { id: mapped.id, clientId, type: mapped.type });
-          const entity = repo.create({
-            ...mapped,
-            userId,
-            clientId,
-            version: 1,
-            isDeleted: false,
-          });
-          await repo.save(entity);
-          return this.applied(clientId, entity);
-        }
-
-        // The record already exists. A CREATE whose version is not newer than
-        // the server's is a replay: a retry, or the same record created again
-        // after a reinstall (SMS re-import, re-created SMS account). That is
-        // idempotent: the server copy wins and is sent back, and a record the
-        // user deleted stays deleted.
-        //
-        // Exception: if the server copy was never changed after it was created
-        // (version 1) and the replay differs, the device edited the record
-        // before it saw the create acknowledged. Keep that edit.
-        const editedBeforeAck =
-          !existing.isDeleted && (existing.version || 1) === 1 && this.hasDiverged(entityType, existing, payload);
-        if ((clientVersion || 1) <= (existing.version || 1) && !editedBeforeAck) {
-          return this.applied(clientId, existing, {
-            isDeleted: Boolean(existing.isDeleted),
-            serverPayload: existing.isDeleted ? undefined : this.getPayload(entityType, existing),
-          });
-        }
-
-        // Newer local version (edited before the first push was acknowledged).
-        const mapped = this.mapForUpdate(entityType, payload);
-        await this.applyLegacyBalance(entityType, userId, payload, mapped, existing);
-        Object.assign(existing, mapped);
-        existing.clientId = clientId;
-        existing.version = (existing.version || 1) + 1;
-        existing.updatedAt = new Date();
-        await repo.save(existing);
-        return this.applied(clientId, existing);
+    if (operationType === 'CREATE') {
+      if (!existing) {
+        const mapped = await this.mapForInsert(repo, entityType, userId, payload);
+        await this.applyLegacyBalance(manager, entityType, userId, payload, mapped, { id: mapped.id, clientId, type: mapped.type });
+        const entity = repo.create({
+          ...mapped,
+          userId,
+          clientId,
+          version: 1,
+          isDeleted: false,
+        });
+        await repo.save(entity);
+        return this.applied(clientId, entity);
       }
 
-      if (operationType === 'UPDATE') {
-        if (!existing) {
-          // Upsert if not found
-          const mapped = await this.mapForInsert(repo, entityType, userId, payload);
-          await this.applyLegacyBalance(entityType, userId, payload, mapped, { id: mapped.id, clientId, type: mapped.type });
-          const entity = repo.create({
-            ...mapped,
-            userId,
-            clientId,
-            version: 1,
-            isDeleted: false,
-          });
-          await repo.save(entity);
-          return this.applied(clientId, entity);
-        }
-
-        // A deleted record stays deleted: an edit from a device that had not
-        // seen the delete must not bring it back.
-        if (existing.isDeleted) {
-          return this.applied(clientId, existing, { isDeleted: true });
-        }
-
-        // clientVersion is the server version the device last saw. If the
-        // server moved on since then and the edit differs, someone else
-        // changed it: let the user choose instead of silently overwriting.
-        const diverged = this.hasDiverged(entityType, existing, payload);
-        if ((existing.version || 1) > (clientVersion || 1) && diverged) {
-          return {
-            clientId,
-            status: 'conflict',
-            serverId: existing.id,
-            serverVersion: existing.version,
-            serverUpdatedAt: existing.updatedAt?.toISOString?.() ?? existing.updatedAt,
-            remotePayload: this.getPayload(entityType, existing),
-          };
-        }
-        const mapped = this.mapForUpdate(entityType, payload);
-        await this.applyLegacyBalance(entityType, userId, payload, mapped, existing);
-        Object.assign(existing, mapped);
-        existing.clientId = clientId; // Associate this clientId with the record
-        existing.version = (existing.version || 1) + 1;
-        existing.updatedAt = new Date();
-        await repo.save(existing);
-        return this.applied(clientId, existing);
+      // The record already exists. A CREATE whose version is not newer than
+      // the server's is a replay: a retry, or the same record created again
+      // after a reinstall (SMS re-import, re-created SMS account). That is
+      // idempotent: the server copy wins and is sent back, and a record the
+      // user deleted stays deleted.
+      //
+      // Exception: if the server copy was never changed after it was created
+      // (version 1) and the replay differs, the device edited the record
+      // before it saw the create acknowledged. Keep that edit.
+      const editedBeforeAck =
+        !existing.isDeleted && (existing.version || 1) === 1 && this.hasDiverged(entityType, existing, payload);
+      if ((clientVersion || 1) <= (existing.version || 1) && !editedBeforeAck) {
+        return this.applied(clientId, existing, {
+          isDeleted: Boolean(existing.isDeleted),
+          serverPayload: existing.isDeleted ? undefined : this.getPayload(entityType, existing),
+        });
       }
 
-      if (operationType === 'DELETE') {
-        if (!existing) {
-          // If doesn't exist, create it as soft-deleted to keep tombstone
-          const mapped = await this.mapForInsert(repo, entityType, userId, payload);
-          const entity = repo.create({
-            ...mapped,
-            userId,
-            clientId,
-            version: clientVersion || 1,
-            isDeleted: true,
-          });
-          await repo.save(entity);
-          return this.applied(clientId, entity);
-        }
-        existing.isDeleted = true;
-        existing.clientId = clientId; // Associate this clientId with the record
-        existing.version = (existing.version || 1) + 1;
-        existing.updatedAt = new Date();
-        await repo.save(existing);
-        return this.applied(clientId, existing);
-      }
-
-      return { clientId, status: 'rejected' };
-    } catch (err) {
-      console.error(`Sync error on operation:`, op, err);
-      return { clientId, status: 'rejected' };
+      // Newer local version (edited before the first push was acknowledged).
+      const mapped = this.mapForUpdate(entityType, payload);
+      await this.applyLegacyBalance(manager, entityType, userId, payload, mapped, existing);
+      Object.assign(existing, mapped);
+      existing.clientId = clientId;
+      existing.version = (existing.version || 1) + 1;
+      existing.updatedAt = new Date();
+      await repo.save(existing);
+      return this.applied(clientId, existing);
     }
+
+    if (operationType === 'UPDATE') {
+      if (!existing) {
+        // Upsert if not found
+        const mapped = await this.mapForInsert(repo, entityType, userId, payload);
+        await this.applyLegacyBalance(manager, entityType, userId, payload, mapped, { id: mapped.id, clientId, type: mapped.type });
+        const entity = repo.create({
+          ...mapped,
+          userId,
+          clientId,
+          version: 1,
+          isDeleted: false,
+        });
+        await repo.save(entity);
+        return this.applied(clientId, entity);
+      }
+
+      // A deleted record stays deleted: an edit from a device that had not
+      // seen the delete must not bring it back.
+      if (existing.isDeleted) {
+        return this.applied(clientId, existing, { isDeleted: true });
+      }
+
+      // clientVersion is the server version the device last saw. If the
+      // server moved on since then and the edit differs, someone else
+      // changed it: let the user choose instead of silently overwriting.
+      const diverged = this.hasDiverged(entityType, existing, payload);
+      if ((existing.version || 1) > (clientVersion || 1) && diverged) {
+        return {
+          clientId,
+          status: 'conflict',
+          serverId: existing.id,
+          serverVersion: existing.version,
+          serverUpdatedAt: existing.updatedAt?.toISOString?.() ?? existing.updatedAt,
+          remotePayload: this.getPayload(entityType, existing),
+        };
+      }
+      const mapped = this.mapForUpdate(entityType, payload);
+      await this.applyLegacyBalance(manager, entityType, userId, payload, mapped, existing);
+      Object.assign(existing, mapped);
+      existing.clientId = clientId; // Associate this clientId with the record
+      existing.version = (existing.version || 1) + 1;
+      existing.updatedAt = new Date();
+      await repo.save(existing);
+      return this.applied(clientId, existing);
+    }
+
+    if (operationType === 'DELETE') {
+      if (!existing) {
+        // If doesn't exist, create it as soft-deleted to keep tombstone
+        const mapped = await this.mapForInsert(repo, entityType, userId, payload);
+        const entity = repo.create({
+          ...mapped,
+          userId,
+          clientId,
+          version: clientVersion || 1,
+          isDeleted: true,
+        });
+        await repo.save(entity);
+        return this.applied(clientId, entity);
+      }
+      existing.isDeleted = true;
+      existing.clientId = clientId; // Associate this clientId with the record
+      existing.version = (existing.version || 1) + 1;
+      existing.updatedAt = new Date();
+      await repo.save(existing);
+      return this.applied(clientId, existing);
+    }
+
+    return { clientId, status: 'rejected' };
   }
 
   /**
