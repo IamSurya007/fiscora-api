@@ -40,7 +40,22 @@ Never change or reuse an existing category id: expenses, budgets and merchant ru
 
 ### Startup data migration
 
-`CategoriesService` runs an idempotent backfill on every boot. It gives legacy expenses, merchant rules and budgets their category ids and merges budgets that map to the same parent. Schema changes are applied by TypeORM `synchronize` (new tables `categories`, `chat_conversations`, `chat_messages`; new columns on `expenses`, `category_rules`, `investments`). Deploy the backend before a mobile build that uses category ids.
+`CategoriesService` runs an idempotent backfill on every boot. It gives legacy expenses, merchant rules and budgets their category ids and merges budgets that map to the same parent. Schema changes are applied by migrations (see below). Deploy the backend before a mobile build that uses category ids.
+
+### Database migrations
+
+`synchronize` is off. The schema changes only through migrations in `src/database/migrations`, which the app runs on boot (`migrationsRun`) before serving requests.
+
+- The first migration, `Baseline`, is the schema as `synchronize` left it. On a database that already has the tables (production) it only records itself; on an empty database it creates everything. It cannot be reverted.
+- After changing an entity, generate a migration against a database that is up to date, review the SQL, and commit it with the entity change:
+
+```bash
+npm run migration:generate -- src/database/migrations/AddSomething
+npm run migration:run      # apply locally
+npm run migration:revert   # undo the last one
+```
+
+The scripts read `DATABASE_URL` from `.env`, so check which database it points at before running `migration:run` or `migration:revert`.
 
 ### Dependency note
 
