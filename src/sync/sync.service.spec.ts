@@ -33,15 +33,23 @@ const mockRepository = () => ({
   createQueryBuilder: jest.fn(queryBuilder),
 });
 
-const mockDataSource = () => ({
-  transaction: jest.fn(async (cb: any) => cb({ query: jest.fn() })),
-});
+const ENTITIES = [Expense, Loan, Investment, Budget, CategoryRule, Account, Category];
+
+// The transaction's manager hands out the same mock repositories, so tests
+// can keep asserting on them.
+const mockDataSource = (...repos: any[]) => {
+  const byEntity = new Map<any, any>(ENTITIES.map((e, i) => [e, repos[i]]));
+  const manager = { query: jest.fn(), getRepository: jest.fn((e: any) => byEntity.get(e)) };
+  return { manager, transaction: jest.fn(async (cb: any) => cb(manager)) };
+};
 
 describe('SyncService', () => {
   let service: SyncService;
   let expenseRepo: any;
   let budgetRepo: any;
   let accountRepo: any;
+  let loanRepo: any;
+  let dataSource: any;
 
   beforeEach(async () => {
     const module: TestingModule = await Test.createTestingModule({
@@ -54,7 +62,7 @@ describe('SyncService', () => {
         { provide: getRepositoryToken(CategoryRule), useFactory: mockRepository },
         { provide: getRepositoryToken(Account), useFactory: mockRepository },
         { provide: getRepositoryToken(Category), useFactory: mockRepository },
-        { provide: DataSource, useFactory: mockDataSource },
+        { provide: DataSource, useFactory: mockDataSource, inject: ENTITIES.map((e) => getRepositoryToken(e)) },
         { provide: ExpensesService, useValue: { checkBudgetAlert: jest.fn().mockResolvedValue(undefined) } },
       ],
     }).compile();
@@ -63,6 +71,8 @@ describe('SyncService', () => {
     expenseRepo = module.get(getRepositoryToken(Expense));
     budgetRepo = module.get(getRepositoryToken(Budget));
     accountRepo = module.get(getRepositoryToken(Account));
+    loanRepo = module.get(getRepositoryToken(Loan));
+    dataSource = module.get(DataSource);
   });
 
   it('should be defined', () => {
@@ -267,6 +277,76 @@ describe('SyncService', () => {
       expect(result[0].status).toBe('applied');
       expect(existing.amount).toBe(120);
       expect(existing.version).toBe(2);
+    });
+  });
+
+  describe('processBatch - transaction', () => {
+    it('runs every read and write on the transaction connection', async () => {
+      expenseRepo.findOne.mockResolvedValue(null);
+      accountRepo.findOne.mockResolvedValue({ id: 'default_bank', userId: 'user-1' });
+      await service.processBatch('user-1', 'expense', [
+        { clientId: 'c1', operationType: 'CREATE', clientVersion: 1, payload: { amount: 10, category: 'Food' } },
+      ]);
+      expect(dataSource.manager.getRepository).toHaveBeenCalledWith(Expense);
+      expect(dataSource.manager.getRepository).toHaveBeenCalledWith(Account);
+      expect(dataSource.manager.query).toHaveBeenCalledWith('SAVEPOINT sync_op');
+      expect(dataSource.manager.query).toHaveBeenCalledWith('RELEASE SAVEPOINT sync_op');
+    });
+
+    it('rolls back only the failing op and still applies the others', async () => {
+      expenseRepo.findOne.mockResolvedValue(null);
+      accountRepo.findOne.mockResolvedValue({ id: 'default_bank', userId: 'user-1' });
+      expenseRepo.save
+        .mockImplementationOnce(() => { throw new Error('duplicate key'); })
+        .mockImplementationOnce((e: any) => ({ ...e, id: 'id-2', updatedAt: new Date() }));
+      const result = await service.processBatch('user-1', 'expense', [
+        { clientId: 'c1', operationType: 'CREATE', clientVersion: 1, payload: { amount: 10, category: 'Food' } },
+        { clientId: 'c2', operationType: 'CREATE', clientVersion: 1, payload: { amount: 20, category: 'Food' } },
+      ]);
+      expect(result.map((r: any) => r.status)).toEqual(['rejected', 'applied']);
+      expect(dataSource.manager.query).toHaveBeenCalledWith('ROLLBACK TO SAVEPOINT sync_op');
+    });
+  });
+
+  describe('processBatch - jsonb fields', () => {
+    const loan = (repayments: any) => ({
+      id: 'loan-1', clientId: 'loan-c1', userId: 'user-1', type: 'TAKEN', name: 'Bank', principal: 1000, total: 1000,
+      interestRate: 0, status: 'ACTIVE', repayments, version: 3, isDeleted: false, updatedAt: new Date(),
+    });
+    const repayment = { id: 'r1', date: '2026-07-01', amount: 100, note: null };
+
+    it('does not flag a conflict when repayments are equal but a different array', async () => {
+      loanRepo.findOne.mockResolvedValue(loan([{ ...repayment }]));
+      const result = await service.processBatch('user-1', 'loan', [
+        { clientId: 'loan-c1', operationType: 'UPDATE', clientVersion: 2,
+          payload: { type: 'TAKEN', name: 'Bank', principal: 1000, total: 1000, repayments: [{ amount: 100, note: null, date: '2026-07-01', id: 'r1' }] } },
+      ]);
+      expect(result[0].status).toBe('applied');
+    });
+
+    it('flags a conflict when repayments really differ', async () => {
+      loanRepo.findOne.mockResolvedValue(loan([{ ...repayment }]));
+      const result = await service.processBatch('user-1', 'loan', [
+        { clientId: 'loan-c1', operationType: 'UPDATE', clientVersion: 2,
+          payload: { type: 'TAKEN', name: 'Bank', principal: 1000, total: 1000, repayments: [{ ...repayment, amount: 150 }] } },
+      ]);
+      expect(result[0].status).toBe('conflict');
+    });
+
+    it('treats a replayed CREATE with equal splits as idempotent', async () => {
+      const splits = [{ categoryId: 'food', amount: 60 }, { categoryId: 'misc', amount: 40 }];
+      expenseRepo.findOne.mockResolvedValue({
+        id: 'server-id-1', clientId: 'client-uuid-1', userId: 'user-1', amount: 100, category: 'Food',
+        date: new Date('2026-07-18T20:30:00.000Z'), method: 'UPI', source: 'MANUAL', accountId: 'default_bank',
+        isCountedAsSpend: true, splits: splits.map((s) => ({ ...s })), version: 1, isDeleted: false, updatedAt: new Date(),
+      });
+      accountRepo.findOne.mockResolvedValue({ id: 'default_bank', userId: 'user-1' });
+      const result = await service.processBatch('user-1', 'expense', [
+        { clientId: 'client-uuid-1', operationType: 'CREATE', clientVersion: 1,
+          payload: { amount: 100, category: 'Food', date: '2026-07-18T20:30:00.000Z', accountId: 'default_bank', splits } },
+      ]);
+      expect(result[0].status).toBe('applied');
+      expect(expenseRepo.save).not.toHaveBeenCalled();
     });
   });
 
