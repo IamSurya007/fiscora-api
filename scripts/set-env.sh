@@ -72,7 +72,7 @@ if [ -n "$secret" ]; then set_var GOOGLE_SHEETS_CLIENT_SECRET "$secret"; fi
 unset secret
 
 # 6. Web app address, used for business card links in the mobile app.
-set_var WEB_APP_URL "$(ask 'Web app address' "$(default_for WEB_APP_URL 'https://spendly-web-psi.vercel.app')")"
+set_var WEB_APP_URL "$(ask 'Web app address' "$(default_for WEB_APP_URL 'https://fiscora-app.vercel.app')")"
 
 # 7. Web origins allowed to call the API (comma-separated, no trailing slash).
 set_var CORS_ORIGINS "$(ask 'Allowed web origins' "$(default_for CORS_ORIGINS "$(current WEB_APP_URL)")")"
