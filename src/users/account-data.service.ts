@@ -15,6 +15,7 @@ import { Party } from '../business-ledger/entities/party.entity';
 import { LedgerEntry } from '../business-ledger/entities/ledger-entry.entity';
 import { Invoice } from '../business-ledger/entities/invoice.entity';
 import { BusinessProfile } from '../business-ledger/entities/business-profile.entity';
+import { BusinessCard } from '../business-card/entities/business-card.entity';
 import { FirebaseAdminService } from '../auth/firebase-admin.service';
 import { NetWorthSnapshot } from '../database/entities/net-worth-snapshot.entity';
 import { TaxProfile } from '../database/entities/tax-profile.entity';
@@ -29,6 +30,7 @@ export const USER_DATA_DELETE_ORDER: EntityTarget<any>[] = [
   Invoice,
   Party,
   BusinessProfile,
+  BusinessCard,
   ChatMessage,
   ChatConversation,
   Expense,
@@ -84,6 +86,10 @@ export class AccountDataService {
         this.messages.find(byUser),
       ]);
 
+    const all = (entity: EntityTarget<any>) => this.dataSource.getRepository(entity).find(byUser);
+    const [customers, customerEntries, invoices, businessProfiles, businessCards, netWorthSnapshots, taxProfiles] =
+      await Promise.all([Party, LedgerEntry, Invoice, BusinessProfile, BusinessCard, NetWorthSnapshot, TaxProfile].map(all));
+
     return {
       exportedAt: new Date().toISOString(),
       format: 'fiscora-export-v1',
@@ -95,6 +101,13 @@ export class AccountDataService {
       investments,
       categories,
       categoryRules,
+      customers,
+      customerEntries,
+      invoices,
+      businessProfile: businessProfiles[0] ?? null,
+      businessCard: businessCards[0] ?? null,
+      netWorthSnapshots,
+      taxProfiles,
       chatConversations: conversations.map((c) => ({
         ...c,
         messages: messages.filter((m) => m.conversationId === c.id),
