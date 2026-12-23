@@ -71,10 +71,16 @@ read -r -s -p "New GOOGLE_SHEETS_CLIENT_SECRET (Enter to keep the current one): 
 if [ -n "$secret" ]; then set_var GOOGLE_SHEETS_CLIENT_SECRET "$secret"; fi
 unset secret
 
+# 6. Web app address, used for business card links in the mobile app.
+set_var WEB_APP_URL "$(ask 'Web app address' "$(default_for WEB_APP_URL 'https://spendly-web-psi.vercel.app')")"
+
+# 7. Web origins allowed to call the API (comma-separated, no trailing slash).
+set_var CORS_ORIGINS "$(ask 'Allowed web origins' "$(default_for CORS_ORIGINS "$(current WEB_APP_URL)")")"
+
 chmod 600 "$ENV_FILE"
 echo
 echo "Saved. Keys now set:"
-grep -E '^(GRIEVANCE_NAME|GRIEVANCE_EMAIL|SHEETS_TOKEN_KEY|SHEETS_OAUTH_REDIRECT_URIS|RAG_ADMIN_UIDS|GOOGLE_SHEETS_CLIENT_SECRET)=' "$ENV_FILE" \
+grep -E '^(GRIEVANCE_NAME|GRIEVANCE_EMAIL|SHEETS_TOKEN_KEY|SHEETS_OAUTH_REDIRECT_URIS|RAG_ADMIN_UIDS|GOOGLE_SHEETS_CLIENT_SECRET|WEB_APP_URL|CORS_ORIGINS)=' "$ENV_FILE" \
   | sed -E 's/^(SHEETS_TOKEN_KEY|GOOGLE_SHEETS_CLIENT_SECRET)=.*/\1=<hidden>/'
 
 if command -v pm2 >/dev/null 2>&1; then

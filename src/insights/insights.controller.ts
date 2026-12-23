@@ -14,6 +14,7 @@ export class InsightsController {
   monthReview(@CurrentUser('uid') userId: string, @Query('month') month?: string) {
     const m = month ?? currentIstMonth();
     if (!/^[0-9]{4}-(0[1-9]|1[0-2])$/.test(m)) throw new BadRequestException('Month must be YYYY-MM');
+    if (m > currentIstMonth()) throw new BadRequestException('That month has not started yet');
     return this.insights.monthReview(userId, m);
   }
 

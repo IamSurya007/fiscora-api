@@ -1,4 +1,4 @@
-import { CanActivate, ExecutionContext, Injectable, UnauthorizedException } from '@nestjs/common';
+import { CanActivate, ExecutionContext, Injectable, Logger, UnauthorizedException } from '@nestjs/common';
 import { Reflector } from '@nestjs/core';
 import { FirebaseAdminService } from './firebase-admin.service';
 import { UsersService } from '../users/users.service';
@@ -6,6 +6,8 @@ import { IS_PUBLIC_KEY } from './public.decorator';
 
 @Injectable()
 export class AuthGuard implements CanActivate {
+  private readonly logger = new Logger(AuthGuard.name);
+
   constructor(
     private firebase: FirebaseAdminService,
     private usersService: UsersService,
@@ -30,18 +32,22 @@ export class AuthGuard implements CanActivate {
 
     const token = authHeader.split('Bearer ')[1];
 
+    let decoded: Awaited<ReturnType<FirebaseAdminService['verifyToken']>>;
     try {
-      const decoded = await this.firebase.verifyToken(token);
-      const dbUser = await this.usersService.findOrCreateFromFirebase(decoded);
-      request.user = {
-        ...decoded,
-        ...dbUser,
-        uid: dbUser.id, // For backward compatibility with @CurrentUser('uid')
-      };
-      return true;
-    } catch (err: any) {
-      console.error('AuthGuard: Firebase token verification/upsert failed:', err.message);
-      throw new UnauthorizedException(`Invalid token: ${err.message}`);
+      decoded = await this.firebase.verifyToken(token);
+    } catch (err) {
+      this.logger.warn(`Token rejected: ${(err as Error).message}`);
+      throw new UnauthorizedException('Invalid or expired token');
     }
+
+    // Outside the try: a database problem is a 500, not a 401. Clients sign the
+    // user out on a 401, so a short outage would log everyone out.
+    const dbUser = await this.usersService.findOrCreateFromFirebase(decoded);
+    request.user = {
+      ...decoded,
+      ...dbUser,
+      uid: dbUser.id, // For backward compatibility with @CurrentUser('uid')
+    };
+    return true;
   }
 }

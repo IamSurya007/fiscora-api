@@ -56,9 +56,12 @@ export function isSpend(e: LedgerEntry): boolean {
   return e.amount > 0 && e.isCountedAsSpend !== false && !isTransfer(e);
 }
 
-/** Credits that count as income (refunds and salary alike; transfers excluded). */
+/**
+ * Credits that count as income (transfers excluded). The "count in totals"
+ * switch works in both directions: a friend paying you back is not income.
+ */
 export function isIncome(e: LedgerEntry): boolean {
-  return e.amount < 0 && !isTransfer(e);
+  return e.amount < 0 && e.isCountedAsSpend !== false && !isTransfer(e);
 }
 
 /**

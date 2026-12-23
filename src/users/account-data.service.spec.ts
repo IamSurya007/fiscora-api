@@ -43,6 +43,7 @@ describe('AccountDataService', () => {
       }),
     };
     const dataSource = {
+      getRepository: jest.fn((entity: any) => ({ find: jest.fn(async () => [{ from: entity.name }]) })),
       transaction: jest.fn(async (cb: any) => {
         calls.push('begin');
         await cb(manager);
@@ -83,6 +84,15 @@ describe('AccountDataService', () => {
 
       const result: any = await service.export('user-1');
 
+      expect(result).toMatchObject({
+        customers: [{ from: 'Party' }],
+        customerEntries: [{ from: 'LedgerEntry' }],
+        invoices: [{ from: 'Invoice' }],
+        businessProfile: { from: 'BusinessProfile' },
+        businessCard: { from: 'BusinessCard' },
+        netWorthSnapshots: [{ from: 'NetWorthSnapshot' }],
+        taxProfiles: [{ from: 'TaxProfile' }],
+      });
       expect(userRepo.findOne).toHaveBeenCalledWith({ where: { id: 'user-1' } });
       for (const entity of ENTITIES) {
         const repo = repos.get(entity);
@@ -111,6 +121,7 @@ describe('AccountDataService', () => {
         'delete:Invoice',
         'delete:Party',
         'delete:BusinessProfile',
+        'delete:BusinessCard',
         'delete:ChatMessage',
         'delete:ChatConversation',
         'delete:Expense',

@@ -4,7 +4,6 @@ import { TypeOrmModule } from '@nestjs/typeorm';
 import { ScheduleModule } from '@nestjs/schedule';
 import { ThrottlerModule } from '@nestjs/throttler';
 import { AppController } from './app.controller';
-import { AppService } from './app.service';
 import { AuthModule } from './auth/auth.module';
 import { UsersModule } from './users/users.module';
 import { NotificationsModule } from './notifications/notifications.module';
@@ -26,6 +25,7 @@ import { BillsModule } from './bills/bills.module';
 import { InsightsModule } from './insights/insights.module';
 import { TaxModule } from './tax/tax.module';
 import { BusinessLedgerModule } from './business-ledger/business-ledger.module';
+import { BusinessCardModule } from './business-card/business-card.module';
 import { databaseOptions } from './database/data-source';
 
 @Module({
@@ -50,6 +50,7 @@ import { databaseOptions } from './database/data-source';
     BusinessModule,
     TaxModule,
     BusinessLedgerModule,
+    BusinessCardModule,
     TypeOrmModule.forRootAsync({
       imports: [ConfigModule],
       inject: [ConfigService],
@@ -69,7 +70,6 @@ import { databaseOptions } from './database/data-source';
   ],
   controllers: [AppController],
   providers: [
-    AppService,
     {
       provide: APP_GUARD,
       useClass: ThrottlerGuard,
