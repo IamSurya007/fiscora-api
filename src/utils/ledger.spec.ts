@@ -38,6 +38,7 @@ describe('ledger classification', () => {
     expect(isTransfer(atm)).toBe(true);
     expect(isSpend(atm)).toBe(false);
     expect(isIncome({ amount: -5000, categoryId: 'transfers' })).toBe(false);
+    expect(isIncome({ amount: -5000, categoryId: 'income', isCountedAsSpend: false })).toBe(false);
   });
 
   it('honours the exclude-from-spend flag', () => {

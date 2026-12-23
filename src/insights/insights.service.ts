@@ -6,9 +6,9 @@ import { Expense } from '../database/entities/expense.entity';
 import { User } from '../database/entities/user.entity';
 import { CategoriesService } from '../categories/categories.service';
 import { NotificationsService } from '../notifications/notifications.service';
-import { istMonthRange } from '../utils/ledger';
+import { currentIstDate, istMonthOf, istMonthRange } from '../utils/ledger';
 import { monthsBefore } from '../budgets/rollover';
-import { monthReview, weeklyRecap } from './review';
+import { monthReview, TREND_MONTHS, weeklyRecap } from './review';
 import { withCronLock } from '../utils/cron-lock';
 
 const DAY = 86_400_000;
@@ -33,13 +33,14 @@ export class InsightsService {
 
   async monthReview(userId: string, month: string) {
     const cur = istMonthRange(month);
-    const prev = istMonthRange(monthsBefore(month, 1));
-    const [current, previous, names] = await Promise.all([
-      this.between(userId, cur.start, cur.end),
-      this.between(userId, prev.start, prev.end),
+    const months = Array.from({ length: TREND_MONTHS }, (_, i) => monthsBefore(month, TREND_MONTHS - 1 - i));
+    const [rows, names] = await Promise.all([
+      this.between(userId, istMonthRange(months[0]).start, cur.end),
       this.categories.namesForUser(userId),
     ]);
-    return monthReview(month, current, previous, (id) => names.name(id) ?? id);
+    const byMonth = new Map<string, Expense[]>(months.map((m) => [m, []]));
+    for (const r of rows) byMonth.get(istMonthOf(r.date))?.push(r);
+    return monthReview(month, byMonth, (id) => names.name(id) ?? id, currentIstDate());
   }
 
   async weekly(userId: string, now = new Date()) {
