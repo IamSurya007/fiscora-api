@@ -95,16 +95,18 @@ $ npm run test:cov
 
 ## Deployment
 
-When you're ready to deploy your NestJS application to production, there are some key steps you can take to ensure it runs as efficiently as possible. Check out the [deployment documentation](https://docs.nestjs.com/deployment) for more information.
+Pushing to `master` runs the GitHub Action, which builds and restarts the API under PM2. Pending migrations run when the API starts, so deploy the API before the web and mobile apps.
 
-If you are looking for a cloud-based platform to deploy your NestJS application, check out [Mau](https://mau.nestjs.com), our official platform for deploying NestJS applications on AWS. Mau makes deployment straightforward and fast, requiring just a few simple steps:
+Settings read from the environment, besides `DATABASE_URL` and the Firebase credentials:
 
-```bash
-$ npm install -g @nestjs/mau
-$ mau deploy
-```
+| Name | Default | What it does |
+|---|---|---|
+| `CORS_ORIGINS` | any origin, with a warning | Comma-separated web origins allowed to call the API. Set this in production. |
+| `WEB_APP_URL` | none | Address of the web app, used for business card links in the mobile app. |
+| `TRUST_PROXY` | `1` | Number of reverse proxies in front of the API, so rate limits see the real client IP. |
+| `ENABLE_SWAGGER` | off in production | `true` serves the API docs in production. |
 
-With Mau, you can deploy your application in just a few clicks, allowing you to focus on building features rather than managing infrastructure.
+`GET /health` answers 200 when the database is reachable and 503 when it is not.
 
 ## Resources
 

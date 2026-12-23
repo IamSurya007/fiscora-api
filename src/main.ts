@@ -1,49 +1,20 @@
+import { Logger } from '@nestjs/common';
 import { NestFactory } from '@nestjs/core';
-import { ValidationPipe } from '@nestjs/common';
-import { SwaggerModule, DocumentBuilder } from '@nestjs/swagger';
+import type { NestExpressApplication } from '@nestjs/platform-express';
 import { AppModule } from './app.module';
+import { configureApp, corsOrigins } from './bootstrap';
 
 async function bootstrap() {
-  const app = await NestFactory.create(AppModule);
-  
-  // Enable CORS
-  app.enableCors({
-    origin: true, // Allows any origin making the request
-    methods: 'GET,HEAD,PUT,PATCH,POST,DELETE,OPTIONS',
-    credentials: true,
-    allowedHeaders: '*',
-  });
+  const app = await NestFactory.create<NestExpressApplication>(AppModule);
+  configureApp(app);
 
-  // Enable global validation pipe
-  app.useGlobalPipes(new ValidationPipe({
-    transform: true,
-    whitelist: true,
-  }));
-
-
-  // Configure Swagger
-  const config = new DocumentBuilder()
-    .setTitle('Spendly API')
-    .setDescription('Personal Finance OS API for Indian Users')
-    .setVersion('1.0')
-    .addBearerAuth(
-      {
-        type: 'http',
-        scheme: 'bearer',
-        bearerFormat: 'JWT',
-        name: 'JWT',
-        description: 'Enter Firebase ID Token',
-        in: 'header',
-      },
-      'bearer', // This matches the name of security scheme
-    )
-    .build();
-  const document = SwaggerModule.createDocument(app, config);
-  SwaggerModule.setup('api', app, document);
+  const logger = new Logger('Bootstrap');
+  if (process.env.NODE_ENV === 'production' && corsOrigins(process.env) === true) {
+    logger.warn('CORS_ORIGINS is not set: any website may call this API from a browser.');
+  }
 
   const port = process.env.PORT ?? 3000;
   await app.listen(port);
-  console.log(`Application is running on: http://localhost:${port}`);
-  console.log(`Swagger documentation is available at: http://localhost:${port}/api`);
+  logger.log(`Listening on port ${port}`);
 }
-bootstrap();
+void bootstrap();
