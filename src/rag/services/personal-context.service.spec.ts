@@ -1,4 +1,5 @@
 import { describeInvestment, describeLoan, installmentsPaid, PersonalContextService } from './personal-context.service';
+import { ExpensesService } from '../../expenses/expenses.service';
 import { InvestmentType, LoanStatus, LoanType } from '../../database/enums';
 
 const now = new Date(2026, 8, 30, 12); // 30 Sep 2026, local time
@@ -122,5 +123,45 @@ describe('personal context figures', () => {
     expect(text).toContain('2026-12 (month to date');
     expect(text).toContain('Average over the last 2 completed month(s): spend ₹39,000/month, income ₹90,000/month');
     expect(text).toContain('outstanding owed ₹30,000');
+  });
+});
+
+describe('spending over the last few days', () => {
+  // 28 Dec 2026, 02:00 IST is still 27 Dec in UTC.
+  const at = new Date('2026-12-27T20:30:00Z');
+  const row = (date: string, amount: number, extra = {}) => ({
+    date: new Date(date), amount, categoryId: 'food', merchant: 'Cafe', isCountedAsSpend: true, scope: 'personal', ...extra,
+  });
+  const rows = [
+    row('2026-12-27T19:00:00Z', 100), // 28 Dec 00:30 IST
+    row('2026-12-27T10:00:00Z', 200),
+    row('2026-12-26T10:00:00Z', 300),
+    row('2026-12-25T10:00:00Z', 400),
+    row('2026-12-26T11:00:00Z', 5000, { categoryId: 'transfers' }),
+    row('2026-12-26T12:00:00Z', 6000, { scope: 'business' }),
+    row('2026-12-26T13:00:00Z', -7000), // credit
+  ];
+  const find = jest.fn(async () => rows);
+  const expenses = new ExpensesService(
+    { find } as any, {} as any, {} as any, {} as any,
+    { namesForUser: async () => ({ name: () => 'Food' }) } as any,
+  );
+
+  it('gives exact totals for the last 3 and 4 days, counting personal spend only', async () => {
+    const service = new PersonalContextService(expenses, { find: async () => [] } as any);
+    const text = await service.build('u1', at);
+    expect(text).toContain('2026-12-28 (today): spent ₹100; last 1 day total ₹100');
+    expect(text).toContain('2026-12-26: spent ₹300; last 3 days total ₹600');
+    expect(text).toContain('2026-12-25: spent ₹400; last 4 days total ₹1,000');
+    expect(text).toContain('- 2026-12-27: ₹200 Food at Cafe');
+    expect(text).not.toContain('₹5,000');
+  });
+
+  it('queries whole IST days and includes days without spending', async () => {
+    find.mockClear();
+    const days = await expenses.getDailySpend('u1', 5, at);
+    expect(days.map((d) => d.total)).toEqual([100, 200, 300, 400, 0]);
+    const range = (find.mock.calls as any)[0][0].where.date.value;
+    expect(range.map((d: Date) => d.toISOString())).toEqual(['2026-12-23T18:30:00.000Z', '2026-12-28T18:29:59.999Z']);
   });
 });

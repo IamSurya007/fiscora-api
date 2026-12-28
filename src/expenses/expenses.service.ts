@@ -9,7 +9,7 @@ import { UpdateExpenseDto } from './dto/update-expense.dto';
 import { QueryExpenseDto } from './dto/query-expense.dto';
 import { NotificationsService } from '../notifications/notifications.service';
 import { AccountType } from '../database/enums';
-import { currentIstMonth, istMonthOf, istMonthRange, isPersonalIncome, isPersonalSpend, LedgerEntry, defaultScopeFor } from '../utils/ledger';
+import { currentIstMonth, istDateOf, istDayStart, istMonthOf, istMonthRange, isPersonalIncome, isPersonalSpend, LedgerEntry, defaultScopeFor } from '../utils/ledger';
 import { ownAccountId } from '../accounts/account-id.util';
 import { CategoriesService } from '../categories/categories.service';
 import { resolveLegacyCategory } from '../categories/category-resolver';
@@ -384,6 +384,42 @@ export class ExpensesService {
       balance,
       byCategory,
     };
+  }
+
+  /**
+   * Personal spend on each of the last [days] IST calendar days, today first.
+   * Today counts as day one, and days without spending are included as zero.
+   */
+  async getDailySpend(userId: string, days: number, now = new Date()) {
+    const DAY_MS = 24 * 60 * 60 * 1000;
+    const todayStart = istDayStart(now);
+    const start = new Date(todayStart.getTime() - (days - 1) * DAY_MS);
+    const [expenses, names] = await Promise.all([
+      this.expensesRepository.find({
+        where: { userId, isDeleted: false, date: Between(start, new Date(todayStart.getTime() + DAY_MS - 1)) },
+        order: { date: 'DESC', id: 'DESC' },
+      }),
+      this.categoriesService.namesForUser(userId),
+    ]);
+
+    type Item = { amount: number; category: string; merchant: string | null };
+    const byDate = new Map<string, { date: string; total: number; items: Item[] }>();
+    for (let i = 0; i < days; i++) {
+      const date = istDateOf(new Date(todayStart.getTime() - i * DAY_MS));
+      byDate.set(date, { date, total: 0, items: [] });
+    }
+    for (const e of expenses.filter(isPersonalSpend)) {
+      const bucket = byDate.get(istDateOf(e.date));
+      if (!bucket) continue;
+      const categoryId = e.categoryId ?? resolveLegacyCategory(e.category, false).categoryId;
+      bucket.total += e.amount;
+      bucket.items.push({
+        amount: e.amount,
+        category: names.name(categoryId) ?? categoryId,
+        merchant: e.merchant || null,
+      });
+    }
+    return [...byDate.values()];
   }
 
   /**
