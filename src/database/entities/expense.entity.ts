@@ -15,6 +15,9 @@ export class Expense {
     if (!this.id) {
       this.id = randomUUID();
     }
+    // Devices identify records by clientId and skip any without one, so a
+    // record created on the web uses its own id.
+    this.clientId ??= this.id;
   }
 
   @Column()
