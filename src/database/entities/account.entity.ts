@@ -60,7 +60,13 @@ export class Account {
   @Column({ type: 'int', nullable: true })
   dueDay: number | null;
 
-  @Column({ type: 'bigint', default: 4280962800 })
+  // Postgres returns bigint as text; phones reject an account whose colour is
+  // not a number. Colours are 32-bit, so a JS number holds them exactly.
+  @Column({
+    type: 'bigint',
+    default: 4280962800,
+    transformer: { to: (v?: number) => v, from: (v: string | null) => (v == null ? v : Number(v)) },
+  })
   colorValue: number;
 
   @Column({ type: 'varchar', nullable: true })
