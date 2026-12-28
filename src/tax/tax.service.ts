@@ -65,7 +65,7 @@ export class TaxService {
   }
 
   resolveFy(fy?: string): number {
-    if (!fy) return fyStartYearOf(new Date());
+    if (fy === undefined) return fyStartYearOf(new Date());
     const start = parseFy(fy);
     if (start === null) throw new BadRequestException('fy must look like 2026-27');
     return start;

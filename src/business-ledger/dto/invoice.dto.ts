@@ -15,6 +15,7 @@ import {
 } from 'class-validator';
 import { Transform, Type } from 'class-transformer';
 import { STATE_CODE_REGEX } from '../ledger';
+import { IsClientId } from '../../utils/create-once';
 
 export class InvoiceItemDto {
   @IsString()
@@ -40,6 +41,9 @@ export class InvoiceItemDto {
 }
 
 export class CreateInvoiceDto {
+  @IsClientId()
+  clientId?: string;
+
   @IsString()
   @IsNotEmpty()
   partyId: string;

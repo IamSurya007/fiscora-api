@@ -2,8 +2,12 @@ import { IsEnum, IsNotEmpty, IsNumber, IsOptional, IsString, MaxLength, Min, IsD
 import { SplitLineDto } from './split-line.dto';
 import { Transform, Type } from 'class-transformer';
 import { PaymentMethod, ExpenseSource } from '../../database/enums';
+import { IsClientId } from '../../utils/create-once';
 
 export class CreateExpenseDto {
+  @IsClientId()
+  clientId?: string;
+
   @IsNumber()
   @Min(0.01)
   amount: number;

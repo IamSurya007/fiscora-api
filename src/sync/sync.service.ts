@@ -1,6 +1,6 @@
 import { Injectable, BadRequestException } from '@nestjs/common';
 import { InjectDataSource, InjectRepository } from '@nestjs/typeorm';
-import { DataSource, EntityManager, Repository } from 'typeorm';
+import { DataSource, EntityManager, In, Repository } from 'typeorm';
 import { Expense } from '../database/entities/expense.entity';
 import { Loan } from '../database/entities/loan.entity';
 import { Investment } from '../database/entities/investment.entity';
@@ -13,8 +13,9 @@ import { LEGACY_CATEGORY_MAP } from '../categories/taxonomy.generated';
 import { ownAccountId } from '../accounts/account-id.util';
 import { openingForTarget, recomputeBalances } from '../accounts/account-balance';
 import { ExpensesService } from '../expenses/expenses.service';
-import { currentIstMonth, istMonthOf } from '../utils/ledger';
+import { currentIstMonth, isTransfer, istMonthOf } from '../utils/ledger';
 import { normalizeRepayments } from '../loans/emi';
+import { lockUserRecords } from '../utils/create-once';
 
 const iso = (d: unknown) => (d instanceof Date ? d.toISOString() : d);
 
@@ -27,6 +28,40 @@ const ENTITY_CLASSES: Record<string, Function> = {
   account: Account,
   category: Category,
 };
+
+/** Operations written together. A failed group is halved, so this also bounds what one bad operation costs. */
+const GROUP_SIZE = 100;
+
+/** Written with every change to an existing record. */
+const STAMP = ['clientId', 'version', 'updatedAt'];
+
+/** Fields that fall back to the current time when the device leaves them out. */
+const TIME_DEFAULTS = ['date', 'startDate', 'maturityDate', 'valueUpdatedAt'];
+
+/** Fields worked out from others, or sent under another name too: sent when any of these is. */
+const SENT_AS: Record<string, string[]> = {
+  category: ['category', 'categoryId'],
+  categoryId: ['categoryId', 'category'],
+  subcategoryId: ['subcategoryId', 'categoryId', 'category'],
+  subcategory: ['subcategory', 'categoryId', 'category'],
+  isCountedAsSpend: ['isCountedAsSpend', 'is_counted_as_spend'],
+};
+
+/**
+ * Where one operation reads and writes. `direct` runs its queries at once;
+ * `grouped` answers from rows loaded for the whole group and keeps the writes
+ * for one statement at the end. The rules are the same code for both.
+ */
+interface Store {
+  accountExists(accountId: string): Promise<boolean>;
+  find(clientId: string, payload: any): Promise<any>;
+  insert(entity: any): Promise<void>;
+  /** [columns]: the ones that changed. */
+  update(entity: any, columns: string[]): Promise<void>;
+}
+
+/** A finished reply, or the record whose id, version and time make up the reply once it is written. */
+type Outcome = { reply: any } | { clientId: string; saved: any };
 
 /** JSON with object keys sorted, so equal jsonb values compare equal whatever their key order. */
 const stableStringify = (v: unknown): string => {
@@ -356,10 +391,40 @@ export class SyncService {
     }
   }
 
+  /**
+   * Takes out of [mapped] what the device did not send. Released apps do not
+   * know every field, and the defaults that suit a new record would erase what
+   * was set on the web. A field sent as null or blank is still a wish to clear
+   * it, with one exception: no app can edit the last four digits.
+   */
+  private onlySent(entityType: string, mapped: any, payload: any, existing: any): any {
+    for (const key of Object.keys(mapped)) {
+      if ((SENT_AS[key] ?? [key]).every((k) => payload?.[k] === undefined)) delete mapped[key];
+    }
+    if (entityType === 'account' && !mapped.accountNumberLast4) delete mapped.accountNumberLast4;
+    if (entityType === 'expense') {
+      // Any edit counts as a review, as on the web.
+      mapped.needsReview = Boolean(payload?.needsReview);
+      // Only a transfer has an account the money went to.
+      const to = existing.transferAccountId;
+      if (to && payload?.transferAccountId === undefined) {
+        const now = { ...existing, ...mapped };
+        if (!isTransfer(now) || now.accountId === to) mapped.transferAccountId = null;
+      }
+    }
+    // The date of a value moves with the value, not with every other edit.
+    if (entityType === 'investment' && mapped.currentValue !== undefined && !payload.valueUpdatedAt) {
+      if (mapped.currentValue !== existing.currentValue) mapped.valueUpdatedAt = mapped.currentValue === null ? null : new Date();
+    }
+    return mapped;
+  }
+
   private hasDiverged(entityType: string, serverRecord: any, payload: any): boolean {
     if (!payload) return false;
-    const mapped = this.mapPayloadToFields(entityType, payload);
+    const mapped = this.onlySent(entityType, this.mapPayloadToFields(entityType, payload), payload, serverRecord);
     for (const key of Object.keys(mapped)) {
+      // Not sent, so "now" was filled in: a repeated request is not an edit.
+      if (TIME_DEFAULTS.includes(key) && !payload[key]) continue;
       const serverVal = serverRecord[key];
       const incomingVal = mapped[key];
       if (serverVal === undefined || incomingVal === undefined) continue;
@@ -424,8 +489,8 @@ export class SyncService {
   }
 
   /** Fields for updating an existing row: the primary key never changes. */
-  private mapForUpdate(entityType: string, payload: any) {
-    const mapped: any = this.mapChecked(entityType, payload);
+  private mapForUpdate(entityType: string, payload: any, existing: any) {
+    const mapped: any = this.onlySent(entityType, this.mapChecked(entityType, payload), payload, existing);
     delete mapped.id;
     return mapped;
   }
@@ -472,15 +537,19 @@ export class SyncService {
 
   private async ensureAccountExists(manager: EntityManager, userId: string, accountId: string): Promise<boolean> {
     const accountRepo = manager.getRepository(Account);
-    const existing = await accountRepo.findOne({
-      where: [
-        { id: accountId, userId },
-        { clientId: accountId, userId },
-      ],
-    });
-    if (existing) return true;
+    const find = () =>
+      accountRepo.findOne({
+        where: [
+          { id: accountId, userId },
+          { clientId: accountId, userId },
+        ],
+      });
+    if (await find()) return true;
 
     if (accountId === 'default_bank') {
+      // A web page or another batch may be creating it at the same moment.
+      await lockUserRecords(manager, userId, 'account');
+      if (await find()) return true;
       const defaultAcc = accountRepo.create({
         id: await ownAccountId(accountRepo, userId, 'default_bank'),
         clientId: 'default_bank',
@@ -488,6 +557,8 @@ export class SyncService {
         name: 'Default Bank Account',
         type: 'bank',
         currentBalance: 0,
+        // Without this the first transaction is taken for part of the opening balance.
+        openingBalance: 0,
         creditLimit: 0,
         accountNumberLast4: '0000',
         colorValue: 4280962800,
@@ -524,23 +595,11 @@ export class SyncService {
     // injected repositories here would take a second pooled connection while
     // this one is held, and enough concurrent batches would exhaust the pool.
     const results: any[] = await this.dataSource.transaction(async (manager) => {
-      await manager.query('SELECT pg_advisory_xact_lock(hashtext($1))', [`sync:${userId}:${entityType}`]);
+      await lockUserRecords(manager, userId, entityType);
       const repo = manager.getRepository(entityClass);
-      const out: any[] = [];
-      for (const op of operations) {
-        // A failed statement aborts the whole Postgres transaction. The
-        // savepoint confines it to this op: it is rejected, the rest apply.
-        await manager.query('SAVEPOINT sync_op');
-        try {
-          out.push(await this.processOperation(manager, repo, userId, entityType, op));
-          await manager.query('RELEASE SAVEPOINT sync_op');
-        } catch (err) {
-          await manager.query('ROLLBACK TO SAVEPOINT sync_op');
-          console.error(
-            `Sync ${entityType} ${op?.operationType} ${op?.clientId} rejected: ${(err as Error)?.message ?? err}`,
-          );
-          out.push({ clientId: op?.clientId, status: 'rejected' });
-        }
+      const out: any[] = new Array(operations.length);
+      for (const group of this.independentGroups(entityType, operations)) {
+        await this.processGroup(manager, repo, userId, entityType, operations, group, out);
       }
       return out;
     });
@@ -557,19 +616,179 @@ export class SyncService {
   }
 
   /**
+   * Positions of the operations in groups that can each be written at once. No
+   * group holds two operations for the same record, and a record's operations
+   * stay in the order they were sent. Accounts and budgets can also match a
+   * record by something other than its client id (and have unique keys), so
+   * theirs run one by one; there are only ever a few.
+   */
+  private independentGroups(entityType: string, operations: any[]): number[][] {
+    if (entityType === 'account' || entityType === 'budget') return operations.map((_, i) => [i]);
+    const rounds: number[][] = [];
+    const seen = new Map<unknown, number>();
+    operations.forEach((op, i) => {
+      const round = seen.get(op?.clientId) ?? 0;
+      seen.set(op?.clientId, round + 1);
+      (rounds[round] ??= []).push(i);
+    });
+    return rounds.flatMap((round) =>
+      Array.from({ length: Math.ceil(round.length / GROUP_SIZE) }, (_, n) => round.slice(n * GROUP_SIZE, (n + 1) * GROUP_SIZE)),
+    );
+  }
+
+  /**
+   * Runs a group in a handful of queries. If the database refuses anything in
+   * it, the group is undone and halved until the refused operation is alone:
+   * that one is rejected and the rest apply.
+   */
+  private async processGroup(
+    manager: EntityManager,
+    repo: Repository<any>,
+    userId: string,
+    entityType: string,
+    operations: any[],
+    group: number[],
+    out: any[],
+  ): Promise<void> {
+    // A failed statement aborts the whole Postgres transaction. The savepoint
+    // confines it to this group.
+    await manager.query('SAVEPOINT sync_op');
+    try {
+      const ops = group.map((i) => operations[i]);
+      const replies =
+        group.length === 1
+          ? [this.reply(await this.processOperation(manager, repo, userId, entityType, ops[0], this.direct(manager, repo, userId, entityType)))]
+          : await this.processTogether(manager, repo, userId, entityType, ops);
+      await manager.query('RELEASE SAVEPOINT sync_op');
+      group.forEach((i, n) => (out[i] = replies[n]));
+    } catch (err) {
+      await manager.query('ROLLBACK TO SAVEPOINT sync_op');
+      if (group.length === 1) {
+        out[group[0]] = this.rejected(entityType, operations[group[0]], err);
+        return;
+      }
+      const half = Math.ceil(group.length / 2);
+      await this.processGroup(manager, repo, userId, entityType, operations, group.slice(0, half), out);
+      await this.processGroup(manager, repo, userId, entityType, operations, group.slice(half), out);
+    }
+  }
+
+  private rejected(entityType: string, op: any, err: unknown) {
+    console.error(`Sync ${entityType} ${op?.operationType} ${op?.clientId} rejected: ${(err as Error)?.message ?? err}`);
+    return { clientId: op?.clientId, status: 'rejected' };
+  }
+
+  private reply(outcome: Outcome): any {
+    return 'reply' in outcome ? outcome.reply : this.applied(outcome.clientId, outcome.saved);
+  }
+
+  private direct(manager: EntityManager, repo: Repository<any>, userId: string, entityType: string): Store {
+    return {
+      accountExists: (id) => this.ensureAccountExists(manager, userId, id),
+      find: (clientId, payload) => this.findExistingRecord(repo, entityType, userId, clientId, payload),
+      insert: async (entity) => {
+        await repo.save(entity);
+      },
+      update: async (entity) => {
+        await repo.save(entity);
+      },
+    };
+  }
+
+  /** Operations on different records: read everything first, decide in memory, then write. */
+  private async processTogether(
+    manager: EntityManager,
+    repo: Repository<any>,
+    userId: string,
+    entityType: string,
+    ops: any[],
+  ): Promise<any[]> {
+    // Locked, because the writes below put back whole columns: a change made
+    // on the web in between has to wait for this batch, not be lost.
+    const rows = await repo.find({
+      where: { userId, clientId: In(ops.map((op) => op?.clientId).filter(Boolean)) },
+      lock: { mode: 'pessimistic_write' },
+    });
+    const byClientId = new Map<string, any>();
+    for (const row of rows) if (!byClientId.has(row.clientId)) byClientId.set(row.clientId, row);
+
+    const accounts = entityType === 'expense' ? await this.accountIdsAmong(manager, userId, ops) : new Set<string>();
+    const inserts: any[] = [];
+    const updates = new Map<string, { columns: string[]; rows: any[] }>();
+    let needsDefaultAccount = false;
+
+    const outcomes: Outcome[] = [];
+    for (const op of ops) {
+      let usesDefaultAccount = false;
+      const store: Store = {
+        accountExists: async (id) => {
+          usesDefaultAccount = id === 'default_bank' && !accounts.has(id);
+          return usesDefaultAccount || accounts.has(id);
+        },
+        find: async (clientId) => byClientId.get(clientId) ?? null,
+        insert: async (entity) => {
+          inserts.push(entity);
+        },
+        update: async (entity, columns) => {
+          const key = [...columns].sort().join();
+          if (!updates.has(key)) updates.set(key, { columns, rows: [] });
+          updates.get(key)!.rows.push(entity);
+        },
+      };
+      try {
+        outcomes.push(await this.processOperation(manager, repo, userId, entityType, op, store));
+        needsDefaultAccount ||= usesDefaultAccount;
+      } catch (err) {
+        // Refused before anything was written, so nothing has to be undone.
+        outcomes.push({ reply: this.rejected(entityType, op, err) });
+      }
+    }
+
+    if (needsDefaultAccount) await this.ensureAccountExists(manager, userId, 'default_bank');
+    if (inserts.length) await repo.save(inserts);
+    for (const { columns, rows: changed } of updates.values()) {
+      // These rows exist and are locked, so this is always the update.
+      await repo.createQueryBuilder().insert().values(changed).orUpdate(columns, ['id']).updateEntity(false).execute();
+    }
+    return outcomes.map((o) => this.reply(o));
+  }
+
+  /** Which of the accounts these transactions name exist, by either of their ids. */
+  private async accountIdsAmong(manager: EntityManager, userId: string, ops: any[]): Promise<Set<string>> {
+    const ids = [
+      ...new Set(ops.filter((op) => op?.operationType !== 'DELETE').map((op) => String(op?.payload?.accountId || 'default_bank'))),
+    ];
+    if (ids.length === 0) return new Set();
+    const found = await manager.getRepository(Account).find({
+      where: [
+        { id: In(ids), userId },
+        { clientId: In(ids), userId },
+      ],
+      select: { id: true, clientId: true },
+    });
+    return new Set(found.flatMap((a) => [a.id, a.clientId]).filter((id): id is string => !!id));
+  }
+
+  /**
    * Budget alerts used to fire only for expenses created on the web. Run them
    * for synced (mobile/SMS) expenses too, limited to the current IST month so a
    * reinstall replaying old history doesn't alert about past months.
    */
   private async alertOnSyncedExpenses(userId: string, operations: any[], results: any[]) {
     const thisMonth = currentIstMonth();
+    const saved = await this.expenseRepo.find({
+      where: { userId, isDeleted: false, clientId: In(operations.filter((_, i) => results[i]?.status === 'applied').map((op) => op.clientId)) },
+    });
+    const byClientId = new Map(saved.map((e) => [e.clientId, e]));
+    // The same budget is asked about many times in a large batch.
+    const known = new Map();
     for (let i = 0; i < operations.length; i++) {
       const op = operations[i];
       if (results[i]?.status !== 'applied') continue;
       if (op.operationType !== 'CREATE' && op.operationType !== 'UPDATE') continue;
-      const expense = await this.expenseRepo.findOne({ where: { userId, clientId: op.clientId } });
-      if (!expense || expense.isDeleted || istMonthOf(expense.date) !== thisMonth) continue;
-      await this.expensesService.checkBudgetAlert(userId, expense);
+      const expense = byClientId.get(op.clientId);
+      if (!expense || istMonthOf(expense.date) !== thisMonth) continue;
+      await this.expensesService.checkBudgetAlert(userId, expense, known);
     }
   }
 
@@ -579,21 +798,22 @@ export class SyncService {
     userId: string,
     entityType: string,
     op: any,
-  ): Promise<any> {
+    store: Store,
+  ): Promise<Outcome> {
     const { clientId, operationType, clientVersion, payload } = op;
     if (!clientId) {
-      return { clientId, status: 'rejected' };
+      return { reply: { clientId, status: 'rejected' } };
     }
 
     if (entityType === 'expense' && (operationType === 'CREATE' || operationType === 'UPDATE')) {
       const targetAccountId = payload?.accountId || 'default_bank';
-      const validAccount = await this.ensureAccountExists(manager, userId, targetAccountId);
+      const validAccount = await store.accountExists(targetAccountId);
       if (!validAccount) {
-        return { clientId, status: 'rejected' };
+        return { reply: { clientId, status: 'rejected' } };
       }
     }
 
-    const existing = await this.findExistingRecord(repo, entityType, userId, clientId, payload);
+    const existing = await store.find(clientId, payload);
 
     if (operationType === 'CREATE') {
       if (!existing) {
@@ -606,8 +826,8 @@ export class SyncService {
           version: 1,
           isDeleted: false,
         });
-        await repo.save(entity);
-        return this.applied(clientId, entity);
+        await store.insert(entity);
+        return { clientId, saved: entity };
       }
 
       // The record already exists. A CREATE whose version is not newer than
@@ -622,21 +842,23 @@ export class SyncService {
       const editedBeforeAck =
         !existing.isDeleted && (existing.version || 1) === 1 && this.hasDiverged(entityType, existing, payload);
       if ((clientVersion || 1) <= (existing.version || 1) && !editedBeforeAck) {
-        return this.applied(clientId, existing, {
-          isDeleted: Boolean(existing.isDeleted),
-          serverPayload: existing.isDeleted ? undefined : this.getPayload(entityType, existing),
-        });
+        return {
+          reply: this.applied(clientId, existing, {
+            isDeleted: Boolean(existing.isDeleted),
+            serverPayload: existing.isDeleted ? undefined : this.getPayload(entityType, existing),
+          }),
+        };
       }
 
       // Newer local version (edited before the first push was acknowledged).
-      const mapped = this.mapForUpdate(entityType, payload);
+      const mapped = this.mapForUpdate(entityType, payload, existing);
       await this.applyLegacyBalance(manager, entityType, userId, payload, mapped, existing);
       Object.assign(existing, mapped);
       existing.clientId = clientId;
       existing.version = (existing.version || 1) + 1;
       existing.updatedAt = new Date();
-      await repo.save(existing);
-      return this.applied(clientId, existing);
+      await store.update(existing, [...Object.keys(mapped).filter((k) => mapped[k] !== undefined), ...STAMP]);
+      return { clientId, saved: existing };
     }
 
     if (operationType === 'UPDATE') {
@@ -651,14 +873,14 @@ export class SyncService {
           version: 1,
           isDeleted: false,
         });
-        await repo.save(entity);
-        return this.applied(clientId, entity);
+        await store.insert(entity);
+        return { clientId, saved: entity };
       }
 
       // A deleted record stays deleted: an edit from a device that had not
       // seen the delete must not bring it back.
       if (existing.isDeleted) {
-        return this.applied(clientId, existing, { isDeleted: true });
+        return { reply: this.applied(clientId, existing, { isDeleted: true }) };
       }
 
       // clientVersion is the server version the device last saw. If the
@@ -667,22 +889,24 @@ export class SyncService {
       const diverged = this.hasDiverged(entityType, existing, payload);
       if ((existing.version || 1) > (clientVersion || 1) && diverged) {
         return {
-          clientId,
-          status: 'conflict',
-          serverId: existing.id,
-          serverVersion: existing.version,
-          serverUpdatedAt: existing.updatedAt?.toISOString?.() ?? existing.updatedAt,
-          remotePayload: this.getPayload(entityType, existing),
+          reply: {
+            clientId,
+            status: 'conflict',
+            serverId: existing.id,
+            serverVersion: existing.version,
+            serverUpdatedAt: existing.updatedAt?.toISOString?.() ?? existing.updatedAt,
+            remotePayload: this.getPayload(entityType, existing),
+          },
         };
       }
-      const mapped = this.mapForUpdate(entityType, payload);
+      const mapped = this.mapForUpdate(entityType, payload, existing);
       await this.applyLegacyBalance(manager, entityType, userId, payload, mapped, existing);
       Object.assign(existing, mapped);
       existing.clientId = clientId; // Associate this clientId with the record
       existing.version = (existing.version || 1) + 1;
       existing.updatedAt = new Date();
-      await repo.save(existing);
-      return this.applied(clientId, existing);
+      await store.update(existing, [...Object.keys(mapped).filter((k) => mapped[k] !== undefined), ...STAMP]);
+      return { clientId, saved: existing };
     }
 
     if (operationType === 'DELETE') {
@@ -696,18 +920,18 @@ export class SyncService {
           version: clientVersion || 1,
           isDeleted: true,
         });
-        await repo.save(entity);
-        return this.applied(clientId, entity);
+        await store.insert(entity);
+        return { clientId, saved: entity };
       }
       existing.isDeleted = true;
       existing.clientId = clientId; // Associate this clientId with the record
       existing.version = (existing.version || 1) + 1;
       existing.updatedAt = new Date();
-      await repo.save(existing);
-      return this.applied(clientId, existing);
+      await store.update(existing, ['isDeleted', ...STAMP]);
+      return { clientId, saved: existing };
     }
 
-    return { clientId, status: 'rejected' };
+    return { reply: { clientId, status: 'rejected' } };
   }
 
   /**

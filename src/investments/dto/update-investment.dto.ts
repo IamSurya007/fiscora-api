@@ -1,4 +1,4 @@
-import { IsEnum, IsNumber, IsOptional, IsString, Min, IsDateString, IsInt } from 'class-validator';
+import { ValidateIf, IsEnum, IsNumber, IsOptional, IsString, Min, IsDateString, IsInt } from 'class-validator';
 import { Transform } from 'class-transformer';
 import { InvestmentType } from '../../database/enums';
 
@@ -12,17 +12,17 @@ export class UpdateInvestmentDto {
   @Transform(({ value }) => typeof value === 'string' ? value.trim() : value)
   name?: string;
 
-  @IsOptional()
+  @ValidateIf((_o, v) => v !== undefined) // null is refused, not ignored
   @IsNumber()
   @Min(0)
   monthlyAmount?: number;
 
-  @IsOptional()
+  @ValidateIf((_o, v) => v !== undefined) // null is refused, not ignored
   @IsNumber()
   @Min(0)
   principal?: number;
 
-  @IsOptional()
+  @ValidateIf((_o, v) => v !== undefined) // null is refused, not ignored
   @IsNumber()
   @Min(0)
   maturityAmount?: number;
@@ -50,9 +50,9 @@ export class UpdateInvestmentDto {
   @Min(0)
   interestRate?: number;
 
-  /** Latest current/market value, e.g. from a fund statement. */
+  /** Latest current/market value, e.g. from a fund statement; null clears it. */
   @IsOptional()
   @IsNumber()
   @Min(0)
-  currentValue?: number;
+  currentValue?: number | null;
 }

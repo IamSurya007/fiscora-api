@@ -9,6 +9,7 @@ export type InvoiceStatus = 'draft' | 'sent' | 'paid';
 @Index(['userId', 'number'], { unique: true })
 @Index(['userId', 'fy', 'serial'])
 @Index(['userId', 'partyId'])
+@Index('IDX_invoices_user_client', ['userId', 'clientId'], { unique: true, where: '"clientId" IS NOT NULL' })
 export class Invoice {
   @PrimaryColumn('varchar')
   id: string;
@@ -20,6 +21,10 @@ export class Invoice {
 
   @Column()
   userId: string;
+
+  /** Id chosen by the client, so a repeated create is saved once. */
+  @Column({ type: 'varchar', nullable: true })
+  clientId: string | null;
 
   @Column()
   partyId: string;

@@ -1,4 +1,4 @@
-import { IsEnum, IsNumber, IsOptional, IsString, Min, IsDateString, IsBoolean, IsInt, Max, IsArray, ValidateNested } from 'class-validator';
+import { ValidateIf, IsEnum, IsNumber, IsOptional, IsString, Min, IsDateString, IsBoolean, IsInt, Max, IsArray, ValidateNested } from 'class-validator';
 import { Transform, Type } from 'class-transformer';
 import { LoanRepaymentDto } from './loan-repayment.dto';
 import { LoanType, LoanStatus } from '../../database/enums';
@@ -13,7 +13,7 @@ export class UpdateLoanDto {
   @Transform(({ value }) => typeof value === 'string' ? value.trim() : value)
   name?: string;
 
-  @IsOptional()
+  @ValidateIf((_o, v) => v !== undefined) // null is refused, not ignored
   @IsNumber()
   @Min(0.01)
   principal?: number;
@@ -24,7 +24,7 @@ export class UpdateLoanDto {
   @Min(0)
   interestRate?: number;
 
-  @IsOptional()
+  @ValidateIf((_o, v) => v !== undefined) // null is refused, not ignored
   @IsNumber()
   @Min(0.01)
   total?: number;
@@ -41,6 +41,12 @@ export class UpdateLoanDto {
   @IsString()
   @Transform(({ value }) => typeof value === 'string' ? value.trim() : value)
   notes?: string;
+
+  /** The day the loan started, when it is not today; interest without EMIs counts from here. */
+  @IsOptional()
+  @IsDateString()
+  createdAt?: string;
+
   @IsOptional()
   @IsBoolean()
   isEmi?: boolean;

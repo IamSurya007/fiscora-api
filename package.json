@@ -17,6 +17,7 @@
     "test:watch": "jest --watch",
     "test:cov": "jest --coverage",
     "test:debug": "node --inspect-brk -r tsconfig-paths/register -r ts-node/register node_modules/.bin/jest --runInBand",
+    "test:evals": "jest --config test/evals/jest.config.js",
     "test:e2e": "jest --config ./test/jest-e2e.json",
     "migration:generate": "node --env-file=.env ./node_modules/typeorm/cli-ts-node-commonjs.js migration:generate -d src/database/data-source.ts",
     "migration:create": "node ./node_modules/typeorm/cli-ts-node-commonjs.js migration:create",

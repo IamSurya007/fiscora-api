@@ -20,6 +20,7 @@ import {
   reminderMessage,
   whatsappReminderLink,
 } from './ledger';
+import { createOnce, lockUserRecords } from '../utils/create-once';
 
 function today(): string {
   // IST calendar date
@@ -91,8 +92,10 @@ export class BusinessLedgerService {
       name: dto.name,
       phone: phoneOrThrow(dto.phone),
       gstin: dto.gstin ?? null,
+      clientId: dto.clientId ?? null,
     });
-    return this.parties.save(party);
+    const { record } = await createOnce(this.parties, 'party', userId, dto.clientId, (m) => m.save(party));
+    return record;
   }
 
   async updateParty(userId: string, id: string, dto: UpdatePartyDto): Promise<Party> {
@@ -136,17 +139,18 @@ export class BusinessLedgerService {
 
   async addEntry(userId: string, partyId: string, dto: CreateEntryDto): Promise<LedgerEntry> {
     await this.findParty(userId, partyId);
-    return this.entries.save(
-      this.entries.create({
-        userId,
-        partyId,
-        date: dto.date.slice(0, 10),
-        amount: dto.amount,
-        direction: dto.direction,
-        note: dto.note || null,
-        invoiceId: null,
-      }),
-    );
+    const entry = this.entries.create({
+      userId,
+      partyId,
+      clientId: dto.clientId ?? null,
+      date: dto.date.slice(0, 10),
+      amount: dto.amount,
+      direction: dto.direction,
+      note: dto.note || null,
+      invoiceId: null,
+    });
+    const { record } = await createOnce(this.entries, 'ledger_entry', userId, dto.clientId, (m) => m.save(entry));
+    return record;
   }
 
   async deleteEntry(userId: string, partyId: string, entryId: string): Promise<void> {
@@ -216,6 +220,13 @@ export class BusinessLedgerService {
     for (let attempt = 0; attempt < 3; attempt++) {
       try {
         return await this.dataSource.transaction(async (m) => {
+          // One invoice at a time per user: each takes the next number, and a
+          // repeated request finds the invoice the first one made.
+          await lockUserRecords(m, userId, 'invoice');
+          if (dto.clientId) {
+            const made = await m.findOne(Invoice, { where: { userId, clientId: dto.clientId } });
+            if (made) return this.withTotals(made, party, profile);
+          }
           const used = await m
             .createQueryBuilder(Invoice, 'i')
             .select('MAX(i.serial)', 'max')
@@ -225,6 +236,7 @@ export class BusinessLedgerService {
           const invoice = m.create(Invoice, {
             userId,
             partyId: party.id,
+            clientId: dto.clientId ?? null,
             number: formatInvoiceNumber(fy, serial),
             fy,
             serial,
@@ -261,29 +273,30 @@ export class BusinessLedgerService {
   }
 
   async setInvoiceStatus(userId: string, id: string, status: InvoiceStatus, paidOn?: string) {
-    const invoice = await this.invoices.findOne({ where: { id, userId } });
-    if (!invoice) throw new NotFoundException('Invoice not found');
-    if (invoice.status !== status) {
-      await this.dataSource.transaction(async (m) => {
-        if (status === 'paid') {
-          await m.save(
-            m.create(LedgerEntry, {
-              userId,
-              partyId: invoice.partyId,
-              date: paidOn ? paidOn.slice(0, 10) : today(),
-              amount: invoice.total,
-              direction: 'got',
-              note: `Payment for invoice ${invoice.number}`,
-              invoiceId: invoice.id,
-            }),
-          );
-        } else if (invoice.status === 'paid') {
-          await m.delete(LedgerEntry, { userId, invoiceId: invoice.id, direction: 'got' });
-        }
-        invoice.status = status;
-        await m.save(invoice);
-      });
-    }
+    await this.dataSource.transaction(async (m) => {
+      // Marking paid twice at once must record one payment.
+      await lockUserRecords(m, userId, 'invoice');
+      const invoice = await m.findOne(Invoice, { where: { id, userId } });
+      if (!invoice) throw new NotFoundException('Invoice not found');
+      if (invoice.status === status) return;
+      if (status === 'paid') {
+        await m.save(
+          m.create(LedgerEntry, {
+            userId,
+            partyId: invoice.partyId,
+            date: paidOn ? paidOn.slice(0, 10) : today(),
+            amount: invoice.total,
+            direction: 'got',
+            note: `Payment for invoice ${invoice.number}`,
+            invoiceId: invoice.id,
+          }),
+        );
+      } else if (invoice.status === 'paid') {
+        await m.delete(LedgerEntry, { userId, invoiceId: invoice.id, direction: 'got' });
+      }
+      invoice.status = status;
+      await m.save(invoice);
+    });
     return this.getInvoice(userId, id);
   }
 

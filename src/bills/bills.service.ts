@@ -4,7 +4,9 @@ import { MoreThanOrEqual, Repository } from 'typeorm';
 import { Account } from '../database/entities/account.entity';
 import { Expense } from '../database/entities/expense.entity';
 import { Loan } from '../database/entities/loan.entity';
-import { AccountType } from '../database/enums';
+import { AccountType, LoanStatus, LoanType } from '../database/enums';
+import { nextDueRow, outstanding } from '../loans/emi';
+import { istDateOf } from '../utils/ledger';
 import { recomputeBalances } from '../accounts/account-balance';
 import { detectRecurring, nextDueForDay } from './recurring';
 
@@ -17,9 +19,19 @@ export interface UpcomingBill {
   categoryId?: string | null;
   accountId?: string;
   loanId?: string;
+  /** Loans only: 'in' when someone owes the user. */
+  direction?: 'in' | 'out';
+  /** True when the due date has passed. */
+  overdue?: boolean;
 }
 
 const iso = (d: Date) => d.toISOString().substring(0, 10);
+
+/**
+ * The same moment with its IST calendar date in the UTC fields, which is what
+ * the date maths in recurring.ts reads. At 02:00 IST it is still yesterday in UTC.
+ */
+const ist = (d: Date) => new Date(d.getTime() + 330 * 60 * 1000);
 
 @Injectable()
 export class BillsService {
@@ -36,13 +48,13 @@ export class BillsService {
       where: { userId, isDeleted: false, date: MoreThanOrEqual(since) },
       select: { id: true, date: true, amount: true, merchant: true, categoryId: true, transferAccountId: true },
     });
-    return detectRecurring(txs, now);
+    return detectRecurring(txs.map((t) => ({ ...t, date: ist(t.date) })), ist(now));
   }
 
-  /** Everything due in the next [days] days: subscriptions, card bills and loan dues. */
+  /** Everything due in the next [days] days, and loans already overdue: subscriptions, card bills and loan dues. */
   async upcoming(userId: string, days = 45, now = new Date()): Promise<UpcomingBill[]> {
-    const horizon = iso(new Date(now.getTime() + days * 24 * 60 * 60 * 1000));
-    const today = iso(now);
+    const horizon = iso(ist(new Date(now.getTime() + days * 24 * 60 * 60 * 1000)));
+    const today = iso(ist(now));
     const out: UpcomingBill[] = [];
 
     for (const r of await this.recurring(userId, now)) {
@@ -62,19 +74,29 @@ export class BillsService {
     const cards = await this.accounts.find({ where: { userId, isDeleted: false, type: AccountType.CREDIT_CARD } });
     for (const c of cards) {
       if (!c.dueDay || c.currentBalance <= 0) continue;
-      const due = iso(nextDueForDay(c.dueDay, now));
+      const due = iso(nextDueForDay(c.dueDay, ist(now)));
       if (due <= horizon) {
         out.push({ kind: 'card', name: c.name, amount: c.currentBalance, dueDate: due, accountId: c.clientId ?? c.id });
       }
     }
 
     const loans = await this.loans.find({ where: { userId, isDeleted: false } });
-    for (const l of loans as any[]) {
-      if (!l.repaymentDate || String(l.status).toLowerCase() === 'paid') continue;
-      const due = iso(new Date(l.repaymentDate));
-      if (due >= today && due <= horizon) {
-        out.push({ kind: 'loan', name: l.name, amount: l.currentTotal ?? l.total, dueDate: due, loanId: l.id });
-      }
+    for (const l of loans) {
+      const left = outstanding(l);
+      if (l.status === LoanStatus.PAID || left <= 0) continue;
+      // An EMI loan asks for its next unpaid instalment, others for what is left.
+      const emi = nextDueRow(l);
+      const dueDate = emi?.dueDate ?? (l.repaymentDate ? istDateOf(l.repaymentDate) : null);
+      if (!dueDate || dueDate > horizon) continue;
+      out.push({
+        kind: 'loan',
+        name: l.name,
+        amount: emi?.emi ?? left,
+        dueDate,
+        loanId: l.id,
+        direction: l.type === LoanType.GIVEN ? 'in' : 'out',
+        overdue: dueDate < today,
+      });
     }
 
     return out.sort((a, b) => a.dueDate.localeCompare(b.dueDate));

@@ -2,8 +2,12 @@ import { IsEnum, IsNotEmpty, IsNumber, IsOptional, IsString, Min, IsDateString, 
 import { Transform, Type } from 'class-transformer';
 import { LoanRepaymentDto } from './loan-repayment.dto';
 import { LoanType } from '../../database/enums';
+import { IsClientId } from '../../utils/create-once';
 
 export class CreateLoanDto {
+  @IsClientId()
+  clientId?: string;
+
   @IsEnum(LoanType)
   type: LoanType;
 
@@ -34,6 +38,12 @@ export class CreateLoanDto {
   @IsString()
   @Transform(({ value }) => typeof value === 'string' ? value.trim() : value)
   notes?: string;
+
+  /** The day the loan started, when it is not today; interest without EMIs counts from here. */
+  @IsOptional()
+  @IsDateString()
+  createdAt?: string;
+
   @IsOptional()
   @IsBoolean()
   isEmi?: boolean;

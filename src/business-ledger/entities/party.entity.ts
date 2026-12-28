@@ -3,6 +3,7 @@ import { randomUUID } from 'crypto';
 
 @Entity('parties')
 @Index(['userId', 'name'])
+@Index('IDX_parties_user_client', ['userId', 'clientId'], { unique: true, where: '"clientId" IS NOT NULL' })
 export class Party {
   @PrimaryColumn('varchar')
   id: string;
@@ -14,6 +15,10 @@ export class Party {
 
   @Column()
   userId: string;
+
+  /** Id chosen by the client, so a repeated create is saved once. */
+  @Column({ type: 'varchar', nullable: true })
+  clientId: string | null;
 
   @Column()
   name: string;

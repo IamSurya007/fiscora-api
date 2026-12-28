@@ -7,6 +7,12 @@ import { RecordConsentDto } from './dto/record-consent.dto';
 import { CurrentUser } from '../auth/current-user.decorator';
 import { AccountDataService } from './account-data.service';
 
+/** Never send stored credentials back, not even encrypted ones. */
+function withoutCredentials(user: any) {
+  const { sheetsToken: _sheets, fcmToken, ...profile } = user;
+  return { ...profile, pushEnabled: !!fcmToken };
+}
+
 @ApiBearerAuth('bearer')
 @Controller('users')
 export class UsersController {
@@ -20,7 +26,7 @@ export class UsersController {
     @CurrentUser('uid') userId: string,
     @Body() dto: UpsertUserDto,
   ) {
-    return this.usersService.upsert(userId, dto);
+    return withoutCredentials(await this.usersService.upsert(userId, dto));
   }
 
   @Post('me/migrate-firestore')
@@ -30,9 +36,7 @@ export class UsersController {
 
   @Get('me')
   async getProfile(@CurrentUser('uid') userId: string) {
-    // Never send stored credentials back, not even encrypted ones.
-    const { sheetsToken, fcmToken, ...profile } = (await this.usersService.findOne(userId)) as any;
-    return { ...profile, pushEnabled: !!fcmToken };
+    return withoutCredentials(await this.usersService.findOne(userId));
   }
 
   @Patch('me/fcm')
@@ -40,7 +44,7 @@ export class UsersController {
     @CurrentUser('uid') userId: string,
     @Body() dto: UpdateFcmDto,
   ) {
-    return this.usersService.updateFcm(userId, dto.fcmToken);
+    return withoutCredentials(await this.usersService.updateFcm(userId, dto.fcmToken));
   }
 
   @Post('me/consent')

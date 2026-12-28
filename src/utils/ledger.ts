@@ -7,6 +7,12 @@ import { SYSTEM_BY_ID, resolveLegacyCategory } from '../categories/category-reso
  */
 const IST_OFFSET_MS = 330 * 60 * 1000;
 
+/** A real calendar month, "2026-01" to "2026-12". */
+export const MONTH_REGEX = /^\d{4}-(0[1-9]|1[0-2])$/;
+
+/** Float sums drift (ten times 0.1 is 0.9999…); money totals are whole paise. */
+export const toPaise = (n: number) => Math.round(n * 100) / 100;
+
 /** [start, end) instants of an IST month given as "YYYY-MM". */
 export function istMonthRange(month: string): { start: Date; end: Date } {
   const [y, m] = month.split('-').map(Number);
@@ -38,6 +44,11 @@ export function istDayStart(date: Date | string): Date {
 
 export function currentIstDate(): string {
   return istDateOf(new Date());
+}
+
+/** Whole days from today (IST) to a "YYYY-MM-DD" date; negative once it has passed. */
+export function istDaysUntil(date: string): number {
+  return Math.round((Date.parse(date) - Date.parse(currentIstDate())) / 86_400_000);
 }
 
 export interface LedgerEntry {
