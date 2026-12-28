@@ -1,6 +1,6 @@
 import { Injectable, NotFoundException, ForbiddenException } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository } from 'typeorm';
+import { EntityManager, In, MoreThanOrEqual, Repository } from 'typeorm';
 import { Account } from '../database/entities/account.entity';
 import { CreateAccountDto } from './dto/create-account.dto';
 import { UpdateAccountDto } from './dto/update-account.dto';
@@ -8,6 +8,13 @@ import { AccountType } from '../database/enums';
 import { ownAccountId } from './account-id.util';
 import { Expense } from '../database/entities/expense.entity';
 import { openingForTarget, recomputeBalances } from './account-balance';
+
+/**
+ * Removing an account with its transactions deletes them one by one, and a
+ * phone uploads those deletes in batches. Transactions deleted no longer than
+ * this before the account's last change count as deleted along with it.
+ */
+export const DELETED_WITH_ACCOUNT_MS = 30 * 60 * 1000;
 
 @Injectable()
 export class AccountsService {
@@ -140,5 +147,58 @@ export class AccountsService {
     account.version = (account.version || 1) + 1;
     account.updatedAt = new Date();
     await this.accountsRepository.save(account);
+  }
+
+  /** Removed accounts, with how many transactions a restore would bring back. */
+  async findRemoved(userId: string) {
+    const accounts = await this.accountsRepository.find({
+      where: { userId, isDeleted: true },
+      order: { updatedAt: 'DESC' },
+    });
+    return Promise.all(
+      accounts.map(async (account) => ({
+        id: account.id,
+        clientId: account.clientId,
+        name: account.name,
+        type: account.type,
+        removedAt: account.updatedAt,
+        transactionCount: await this.expensesRepository.count({ where: this.deletedWith(account) }),
+      })),
+    );
+  }
+
+  /**
+   * Brings back a removed account and the transactions deleted along with it.
+   * Versions and updatedAt move on so every device pulls the records again.
+   * Restoring an account that is not removed changes nothing.
+   */
+  async restore(userId: string, id: string): Promise<{ account: Account; restoredTransactions: number }> {
+    const restoredTransactions = await this.accountsRepository.manager.transaction(async (manager: EntityManager) => {
+      // The same locks as sync, so a phone's upload can't interleave.
+      for (const type of ['account', 'expense']) {
+        await manager.query('SELECT pg_advisory_xact_lock(hashtext($1))', [`sync:${userId}:${type}`]);
+      }
+      const accounts = manager.getRepository(Account);
+      const account = await accounts.findOne({ where: { id, userId } });
+      if (!account) throw new NotFoundException('Account not found');
+      if (!account.isDeleted) return 0;
+
+      const now = new Date();
+      const bump = { isDeleted: false, updatedAt: now, version: () => '"version" + 1' };
+      const expenses = await manager.getRepository(Expense).update(this.deletedWith(account), bump);
+      await accounts.update({ id: account.id, userId }, bump);
+      return expenses.affected ?? 0;
+    });
+    await recomputeBalances(this.accountsRepository, this.expensesRepository, userId);
+    return { account: await this.findOne(userId, id), restoredTransactions };
+  }
+
+  private deletedWith(account: Account) {
+    return {
+      userId: account.userId,
+      isDeleted: true,
+      accountId: In([account.id, account.clientId].filter((x): x is string => !!x)),
+      updatedAt: MoreThanOrEqual(new Date(account.updatedAt.getTime() - DELETED_WITH_ACCOUNT_MS)),
+    };
   }
 }
