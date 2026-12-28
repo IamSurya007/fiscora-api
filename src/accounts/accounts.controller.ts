@@ -26,6 +26,19 @@ export class AccountsController {
     return this.accountsService.findAll(userId);
   }
 
+  // Before ':id', which would otherwise take "removed" as an account id.
+  @Get('removed')
+  @ApiOperation({ summary: 'List removed accounts that can be restored' })
+  async findRemoved(@CurrentUser('uid') userId: string) {
+    return this.accountsService.findRemoved(userId);
+  }
+
+  @Post(':id/restore')
+  @ApiOperation({ summary: 'Restore a removed account and the transactions deleted with it' })
+  async restore(@CurrentUser('uid') userId: string, @Param('id') id: string) {
+    return this.accountsService.restore(userId, id);
+  }
+
   @Get(':id')
   @ApiOperation({ summary: 'Get details of a specific account' })
   async findOne(
