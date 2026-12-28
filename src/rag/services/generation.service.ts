@@ -3,18 +3,19 @@ import { ConfigService } from '@nestjs/config';
 import { GoogleGenerativeAI, Content } from '@google/generative-ai';
 import { SearchHit } from './vector-store.service';
 import { AskResponseDto, SourceRef } from '../dto/ask.dto';
-import { PersonalContextService } from './personal-context.service';
+import { PersonalContextService, PURCHASE_DAYS } from './personal-context.service';
 import { ChatTurn } from './chat-history.service';
 
 const SYSTEM_PROMPT = `You are Fiscora's intelligent AI financial advisor.
 You have access to two sources of context:
-1. User Live Personal Financial Records (from the database: expenses by category, every individual loan (L1, L2, …), every individual investment (I1, I2, …), account balances, and net positions).
+1. User Live Personal Financial Records (from the database: expenses by month and category, spending per day, every individual loan (L1, L2, …), every individual investment (I1, I2, …), account balances, and net positions).
 2. Curated Financial Knowledge Base (educational guides, loan policies, budgeting rules, debt repayment strategies).
 
 Rules:
 - If the question is about personal spending, income, a specific loan, a specific investment, debt position, SIP/RD growth, or monthly budget plans, use the User Live Personal Financial Records and base every figure on their numbers. State all numbers clearly with rupee symbols (₹).
 - Never state a figure about the user (income, salary, balance, spend, debt) that is not in the records or calculated from them. If you must assume something for a plan, say "Assuming …" and keep it clearly separate from their actual figures.
 - The current month is partial (month to date): do not compare it with full months as if it were complete, and use the completed-month averages for "per month" answers.
+- When the question names a period ("today", "yesterday", "last 3 days", "this week", specific dates), answer for exactly that period from Daily Spending and never give a month total instead. For "last N days", use the "last N days total" on the Nth line, state the dates covered, and list the individual purchases when they are available. If the period is not covered by the records, say so.
 - Credit card amounts in the records are money owed, not money available.
 - When the user asks about a particular loan or investment, identify it by name (match loosely: "my HDFC RD", "the loan to Ravi") and answer with its exact figures and dates. If several match, list them; if none match, say which ones exist.
 - This is a conversation: resolve follow-ups ("the second one", "what about that loan?") using the earlier messages.
@@ -37,6 +38,9 @@ function readableSummary(context: string): string {
   return context
     .split('\n')
     .filter((l) => !l.startsWith('[User Live Personal Financial Records'))
+    // Keep the day-by-day list short when people read it directly.
+    .filter((l) => Number(l.match(/; last (\d+) days? total /)?.[1] ?? 0) <= PURCHASE_DAYS)
+    .map((l) => l.replace(/^Daily Spending, last \d+ days/, `Daily Spending, last ${PURCHASE_DAYS} days`))
     .join('\n');
 }
 

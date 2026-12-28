@@ -31,6 +31,11 @@ export function istDateOf(date: Date | string): string {
   return new Date(new Date(date).getTime() + IST_OFFSET_MS).toISOString().substring(0, 10);
 }
 
+/** Instant at which the IST calendar day containing `date` starts. */
+export function istDayStart(date: Date | string): Date {
+  return new Date(Date.parse(istDateOf(date)) - IST_OFFSET_MS);
+}
+
 export function currentIstDate(): string {
   return istDateOf(new Date());
 }

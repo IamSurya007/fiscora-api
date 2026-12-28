@@ -13,6 +13,11 @@ import { outstanding, nextDueRow } from '../../loans/emi';
 
 /** Max items listed per section; the rest are summarised in one line. */
 export const MAX_ITEMS_PER_SECTION = 25;
+/** Days of day-by-day spending given to the assistant. */
+export const DAILY_SPEND_DAYS = 31;
+/** Individual purchases are listed for this many of the most recent days. */
+export const PURCHASE_DAYS = 7;
+const MAX_PURCHASES = 50;
 
 const inr = (n: number) => `₹${Math.round(n).toLocaleString('en-IN')}`;
 /** IST calendar day: users are in India, the server runs in UTC. */
@@ -115,8 +120,9 @@ export class PersonalContextService {
   ) {}
 
   async build(userId: string, now = new Date()): Promise<string> {
-    const [expenses, loans, investments, accounts] = await Promise.all([
+    const [expenses, daily, loans, investments, accounts] = await Promise.all([
       this.expensesSection(userId, now).catch(() => ''),
+      this.dailySpendSection(userId, now).catch(() => ''),
       this.loansSection(userId, now).catch(() => ''),
       this.investmentsSection(userId, now).catch(() => ''),
       this.accountsSection(userId).catch(() => ''),
@@ -125,6 +131,7 @@ export class PersonalContextService {
       '[User Live Personal Financial Records from PostgreSQL Database]',
       `Today is ${day(now)}.`,
       expenses,
+      daily,
       loans,
       investments,
       accounts,
@@ -172,6 +179,37 @@ export class PersonalContextService {
       '- Monthly Breakdowns:',
       ...lines,
     ].join('\n');
+  }
+
+  /**
+   * Spending per day with a running total, so "how much in the last N days"
+   * is read off one line instead of being added up by the model.
+   */
+  private async dailySpendSection(userId: string, now: Date): Promise<string> {
+    const days = await this.expensesService.getDailySpend(userId, DAILY_SPEND_DAYS, now);
+    let running = 0;
+    const lines = days.map((d, i) => {
+      running += d.total;
+      const n = i + 1;
+      return `- ${d.date}${i === 0 ? ' (today)' : ''}: spent ${inr(d.total)}; last ${n} day${n > 1 ? 's' : ''} total ${inr(running)}`;
+    });
+    const purchases = days.slice(0, PURCHASE_DAYS).flatMap((d) =>
+      d.items.map((e) => {
+        const merchant = e.merchant?.replace(/\s+/g, ' ').trim().slice(0, 60);
+        return `- ${d.date}: ${inr(e.amount)} ${e.category}${merchant ? ` at ${merchant}` : ''}`;
+      }),
+    );
+    const out = [
+      `Daily Spending, last ${days.length} days (newest first; "last N days" includes today):`,
+      ...lines,
+    ];
+    if (purchases.length > 0) {
+      out.push(`Individual purchases, last ${PURCHASE_DAYS} days:`, ...purchases.slice(0, MAX_PURCHASES));
+      if (purchases.length > MAX_PURCHASES) {
+        out.push(`- …and ${purchases.length - MAX_PURCHASES} more purchases not listed.`);
+      }
+    }
+    return out.join('\n');
   }
 
   private async loansSection(userId: string, now: Date): Promise<string> {
