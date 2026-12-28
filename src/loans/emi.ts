@@ -34,6 +34,9 @@ export interface EmiLoanLike {
   emiStartDate?: Date | string | null;
   emiDayOfMonth?: number | null;
   repayments?: LoanRepayment[] | null;
+  status?: string | null;
+  /** When the loan started; interest without EMIs counts from here. */
+  createdAt?: Date | string | null;
 }
 
 const round2 = (v: number) => Math.round((v + Number.EPSILON) * 100) / 100;
@@ -128,15 +131,28 @@ export function totalRepaid(repayments?: LoanRepayment[] | null): number {
   return round2((repayments ?? []).reduce((s, r) => s + (Number(r.amount) || 0), 0));
 }
 
-/** Amount payable over the loan's life: the schedule's sum for EMI loans, else `total`. */
-export function totalPayable(loan: EmiLoanLike): number {
+/**
+ * Amount payable over the loan's life. An EMI loan: the schedule's sum. Any
+ * other loan, by the same rule on phone, web and server: the agreed `total`
+ * when it is more than what was borrowed, otherwise what was borrowed plus
+ * simple interest from the day the loan started until today.
+ */
+export function totalPayable(loan: EmiLoanLike, now: Date = new Date()): number {
   const rows = scheduleForLoan(loan);
   if (rows.length) return round2(rows.reduce((s, r) => s + r.emi, 0));
-  return round2(loan.total || loan.principal || 0);
+  const principal = loan.principal || 0;
+  const total = loan.total || 0;
+  if (total > principal) return round2(total);
+  if (loan.status === 'PAID') return round2(total || principal);
+  const rate = loan.interestRate || 0;
+  const days = loan.createdAt ? Math.floor((now.getTime() - new Date(loan.createdAt).getTime()) / 86_400_000) : 0;
+  if (rate <= 0 || !(days > 0)) return round2(principal);
+  return round2(principal * (1 + (rate / 100) * (days / 365)));
 }
 
-export function outstanding(loan: EmiLoanLike): number {
-  return round2(totalPayable(loan) - totalRepaid(loan.repayments));
+/** Still to be repaid, never below 0. */
+export function outstanding(loan: EmiLoanLike, now: Date = new Date()): number {
+  return Math.max(0, round2(totalPayable(loan, now) - totalRepaid(loan.repayments)));
 }
 
 /**

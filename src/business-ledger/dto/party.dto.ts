@@ -1,12 +1,16 @@
 import { IsNotEmpty, IsOptional, IsString, Matches, MaxLength } from 'class-validator';
 import { Transform } from 'class-transformer';
 import { GSTIN_REGEX } from '../ledger';
+import { IsClientId } from '../../utils/create-once';
 
 const trim = ({ value }: { value: unknown }) => (typeof value === 'string' ? value.trim() : value);
 const upper = ({ value }: { value: unknown }) =>
   typeof value === 'string' ? value.trim().toUpperCase() || null : value;
 
 export class CreatePartyDto {
+  @IsClientId()
+  clientId?: string;
+
   @IsString()
   @IsNotEmpty()
   @MaxLength(120)

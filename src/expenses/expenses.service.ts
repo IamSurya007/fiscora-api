@@ -1,6 +1,6 @@
 import { Injectable, NotFoundException, ForbiddenException, BadRequestException } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository, Between, ILike, LessThan, Like } from 'typeorm';
+import { Repository, Between, Like } from 'typeorm';
 import { Expense } from '../database/entities/expense.entity';
 import { Budget } from '../database/entities/budget.entity';
 import { Account } from '../database/entities/account.entity';
@@ -8,9 +8,9 @@ import { CreateExpenseDto } from './dto/create-expense.dto';
 import { UpdateExpenseDto } from './dto/update-expense.dto';
 import { QueryExpenseDto } from './dto/query-expense.dto';
 import { NotificationsService } from '../notifications/notifications.service';
-import { AccountType } from '../database/enums';
-import { currentIstMonth, istDateOf, istDayStart, istMonthOf, istMonthRange, isPersonalIncome, isPersonalSpend, LedgerEntry, defaultScopeFor } from '../utils/ledger';
-import { ownAccountId } from '../accounts/account-id.util';
+import { currentIstMonth, istDateOf, istDayStart, istMonthOf, istMonthRange, isPersonalIncome, isPersonalSpend, LedgerEntry, defaultScopeFor, MONTH_REGEX, toPaise } from '../utils/ledger';
+import { createDefaultAccount } from '../accounts/default-account';
+import { createOnce } from '../utils/create-once';
 import { CategoriesService } from '../categories/categories.service';
 import { resolveLegacyCategory } from '../categories/category-resolver';
 import { recomputeBalances } from '../accounts/account-balance';
@@ -20,7 +20,7 @@ const TRANSFER_CATEGORY = { categoryId: 'transfers', subcategoryId: 'transfers.s
 /** Split lines must account for the whole transaction (to the paisa). */
 function assertSplitsAddUp(splits: { amount: number }[] | undefined, total: number) {
   if (!splits || splits.length === 0) return;
-  const sum = splits.reduce((t, l) => t + l.amount, 0);
+  const sum = toPaise(splits.reduce((t, l) => t + l.amount, 0));
   if (Math.abs(sum - total) > 0.01) {
     throw new BadRequestException(`Split lines add up to ${sum}, not ${total}`);
   }
@@ -73,21 +73,8 @@ export class ExpensesService {
     }
 
     if (targetId === 'default_bank') {
-      const defaultAcc = this.accountsRepository.create({
-        id: await ownAccountId(this.accountsRepository, userId, 'default_bank'),
-        clientId: 'default_bank',
-        userId,
-        name: 'Default Bank Account',
-        type: AccountType.BANK,
-        currentBalance: 0,
-        creditLimit: 0,
-        accountNumberLast4: '0000',
-        colorValue: 4280962800,
-        version: 1,
-        isDeleted: false,
-      });
-      await this.accountsRepository.save(defaultAcc);
-      return defaultAcc.id;
+      const account = await createDefaultAccount(this.accountsRepository, userId, { mustBeLive: true });
+      return account.clientId ?? account.id;
     }
 
     throw new BadRequestException(`Account with id '${targetId}' not found for user`);
@@ -127,8 +114,15 @@ export class ExpensesService {
       date: new Date(dto.date),
     });
 
-    const savedExpense = await this.expensesRepository.save(expense);
+    const { record: savedExpense, repeated } = await createOnce(
+      this.expensesRepository,
+      'expense',
+      userId,
+      dto.clientId,
+      (m) => m.save(expense),
+    );
     await this.refreshBalances(userId);
+    if (repeated) return savedExpense;
 
     // Trigger budget check asynchronously
     this.checkBudgetAlert(userId, savedExpense).catch(err => {
@@ -138,94 +132,60 @@ export class ExpensesService {
     return savedExpense;
   }
 
+  /** One month, or a search across all months. Newest first, in pages. */
   async findAll(userId: string, query: QueryExpenseDto): Promise<Expense[]> {
-    if (query.q && query.q.trim()) return this.search(userId, query);
-    const { start, end } = istMonthRange(query.month);
+    const qb = this.expensesRepository
+      .createQueryBuilder('e')
+      .where('e.userId = :userId AND e.isDeleted = false', { userId });
 
-    const whereConditions: any = {
-      userId,
-      isDeleted: false,
-      date: Between(start, new Date(end.getTime() - 1)),
-    };
-
-    if (query.category) {
-      whereConditions.category = query.category;
+    const term = query.q?.trim();
+    if (term) {
+      // Escape LIKE wildcards so "50%" searches for the text, not a pattern.
+      const like = `%${term.replace(/[%_\\]/g, (c) => `\\${c}`)}%`;
+      const columns = ['e.merchant', 'e.note', 'e.category', 'e.subcategory'];
+      const matches = columns.map((c) => `${c} ILIKE :like`);
+      const amount = Number(term.replace(/[₹,\s]/g, ''));
+      // Numbers also match the exact amount, money in or out.
+      if (Number.isFinite(amount) && amount > 0) matches.push('abs(e.amount) = :amount');
+      qb.andWhere(`(${matches.join(' OR ')})`, { like, amount });
+    } else {
+      const { start, end } = istMonthRange(query.month);
+      qb.andWhere('e.date >= :start AND e.date < :end', { start, end });
     }
 
-    if (query.source) {
-      whereConditions.source = query.source;
+    if (query.category) qb.andWhere('e.category = :category', { category: query.category });
+    if (query.categoryId) {
+      // A category id matches expenses in that category or subcategory.
+      qb.andWhere('(e.categoryId = :categoryId OR e.subcategoryId = :categoryId)', { categoryId: query.categoryId });
     }
+    if (query.source) qb.andWhere('e.source = :source', { source: query.source });
+    if (query.needsReview) qb.andWhere('e.needsReview = true');
 
-    if (query.needsReview) {
-      whereConditions.needsReview = true;
-    }
-
-    // A category id matches expenses in that category or subcategory.
-    const categoryVariants: any[] = query.categoryId
-      ? [{ categoryId: query.categoryId }, { subcategoryId: query.categoryId }]
-      : [{}];
-    const withCategory = (extra: any) => categoryVariants.map((v) => ({ ...whereConditions, ...v, ...extra }));
-
-    // Apply cursor pagination if cursor is provided
     if (query.cursor) {
-      const cursorExpense = await this.expensesRepository.findOne({
-        where: { id: query.cursor, userId },
-      });
-      if (cursorExpense) {
-        const cursorDate = cursorExpense.date;
-        const cursorId = cursorExpense.id;
-
-        // Stay inside the requested month: replacing `date` with LessThan
-        // alone made later pages return every older month too.
-        return this.expensesRepository.find({
-          where: [
-            ...withCategory({ date: Between(start, new Date(cursorDate.getTime() - 1)) }),
-            ...withCategory({ date: cursorDate, id: LessThan(cursorId) }),
-          ],
-          order: {
-            date: 'DESC',
-            id: 'DESC',
-          },
-          take: query.limit,
-        });
-      }
+      const last = await this.expensesRepository.findOne({ where: { id: query.cursor, userId }, select: { id: true } });
+      // Starting again from the top would repeat rows the caller already has.
+      if (!last) throw new BadRequestException('cursor is not one of your transactions');
+      qb.andWhere(
+        '(e.date, e.id) < (SELECT c.date, c.id FROM expenses c WHERE c.id = :cursor)',
+        { cursor: query.cursor },
+      );
     }
 
-    return this.expensesRepository.find({
-      where: withCategory({}),
-      order: {
-        date: 'DESC',
-        id: 'DESC',
-      },
-      take: query.limit,
-    });
-  }
-
-  /** Search across all months, newest first. Numbers also match the exact amount (either sign). */
-  private async search(userId: string, query: QueryExpenseDto): Promise<Expense[]> {
-    const term = query.q!.trim();
-    // Escape LIKE wildcards so "50%" searches for the text, not a pattern.
-    const like = ILike(`%${term.replace(/[%_\\]/g, (c) => `\\${c}`)}%`);
-    const base: any = { userId, isDeleted: false };
-    if (query.needsReview) base.needsReview = true;
-    const where: any[] = [
-      { ...base, merchant: like },
-      { ...base, note: like },
-      { ...base, category: like },
-      { ...base, subcategory: like },
-    ];
-    const amount = Number(term.replace(/[₹,\s]/g, ''));
-    if (Number.isFinite(amount) && amount > 0) {
-      where.push({ ...base, amount }, { ...base, amount: -amount });
-    }
-    return this.expensesRepository.find({
-      where,
-      order: { date: 'DESC', id: 'DESC' },
-      take: Math.min(query.limit ?? 50, 100),
-    });
+    return qb
+      .orderBy('e.date', 'DESC')
+      .addOrderBy('e.id', 'DESC')
+      .take(query.limit ?? 50)
+      .getMany();
   }
 
   async findOne(userId: string, id: string): Promise<Expense> {
+    const expense = await this.findOwned(userId, id);
+    if (expense.isDeleted) throw new NotFoundException('Expense not found');
+    return expense;
+  }
+
+  /** The user's expense, also when it is already deleted. */
+  private async findOwned(userId: string, id: string): Promise<Expense> {
     const expense = await this.expensesRepository.findOne({ where: { id } });
     if (!expense) {
       throw new NotFoundException('Expense not found');
@@ -300,7 +260,9 @@ export class ExpensesService {
   }
 
   async remove(userId: string, id: string): Promise<void> {
-    const expense = await this.findOne(userId, id);
+    const expense = await this.findOwned(userId, id);
+    // Deleting again (a repeated request) must not look like a new change.
+    if (expense.isDeleted) return;
     // Soft delete so the mobile app receives a tombstone on its next pull.
     expense.isDeleted = true;
     expense.version = (expense.version || 1) + 1;
@@ -314,10 +276,8 @@ export class ExpensesService {
   }
 
   async getSummary(userId: string, month?: string) {
-    let targetMonth = month;
-    if (!targetMonth) {
-      targetMonth = currentIstMonth();
-    } else if (!/^\d{4}-\d{2}$/.test(targetMonth)) {
+    const targetMonth = month ?? currentIstMonth();
+    if (!MONTH_REGEX.test(targetMonth)) {
       throw new BadRequestException('Month must be in YYYY-MM format');
     }
 
@@ -336,10 +296,10 @@ export class ExpensesService {
 
     const spendExpenses = expenses.filter(isPersonalSpend);
 
-    const totalExpenses = spendExpenses.reduce((sum, exp) => sum + exp.amount, 0);
+    const totalExpenses = toPaise(spendExpenses.reduce((sum, exp) => sum + exp.amount, 0));
     // Credits are stored as negative amounts; transfers are neither side.
-    const totalIncome = expenses.filter(isPersonalIncome).reduce((sum, exp) => sum - exp.amount, 0);
-    const balance = totalIncome - totalExpenses;
+    const totalIncome = toPaise(expenses.filter(isPersonalIncome).reduce((sum, exp) => sum - exp.amount, 0));
+    const balance = toPaise(totalIncome - totalExpenses);
 
     // Group by parent category, with a subcategory breakdown.
     type Bucket = { total: number; count: number; subs: Map<string, { total: number; count: number }> };
@@ -364,13 +324,13 @@ export class ExpensesService {
       .map(([categoryId, b]) => ({
         category: names.name(categoryId) ?? categoryId,
         categoryId,
-        total: b.total,
+        total: toPaise(b.total),
         count: b.count,
         subcategories: [...b.subs.entries()]
           .map(([subcategoryId, s]) => ({
             subcategory: names.name(subcategoryId) ?? subcategoryId,
             subcategoryId,
-            total: s.total,
+            total: toPaise(s.total),
             count: s.count,
           }))
           .sort((x, y) => y.total - x.total),
@@ -428,30 +388,23 @@ export class ExpensesService {
    * Alerts once when this expense pushes the category across 80% or 100%,
    * instead of on every expense after 80%. Public so synced expenses alert too.
    */
-  async checkBudgetAlert(userId: string, expense: LedgerEntry & { date: Date | string }): Promise<void> {
+  /** [known] keeps what was read for a category and month, for a caller with many expenses to check. */
+  async checkBudgetAlert(
+    userId: string,
+    expense: LedgerEntry & { date: Date | string },
+    known: Map<string, { budget?: Budget; totalSpent: number }> = new Map(),
+  ): Promise<void> {
     if (!isPersonalSpend(expense)) return;
     const categoryId = (expense.categoryId ?? resolveLegacyCategory(expense.category).categoryId)?.split('.')[0];
     if (!categoryId) return;
     const month = istMonthOf(expense.date);
 
-    const budgets = await this.budgetsRepository.find({
-      where: [
-        { userId, month, category: categoryId, isDeleted: false },
-        { userId, month: 'all', category: categoryId, isDeleted: false },
-      ],
-    });
-    const budget = budgets.find(b => b.month === month) ?? budgets[0];
+    const key = `${month}|${categoryId}`;
+    const state = known.get(key) ?? (await this.budgetState(userId, month, categoryId));
+    known.set(key, state);
+    const { budget, totalSpent } = state;
     if (!budget || budget.limit <= 0) return;
 
-    const { start, end } = istMonthRange(month);
-    const expenses = await this.expensesRepository.find({
-      where: [
-        { userId, categoryId, isDeleted: false, date: Between(start, new Date(end.getTime() - 1)) },
-        { userId, categoryId: Like(`${categoryId}.%`), isDeleted: false, date: Between(start, new Date(end.getTime() - 1)) },
-      ],
-    });
-
-    const totalSpent = expenses.filter(isPersonalSpend).reduce((sum, exp) => sum + exp.amount, 0);
     const percentNow = (totalSpent / budget.limit) * 100;
     const percentBefore = ((totalSpent - expense.amount) / budget.limit) * 100;
     const crossed = [100, 80].find(t => percentBefore < t && percentNow >= t);
@@ -460,5 +413,26 @@ export class ExpensesService {
       const names = await this.categoriesService.namesForUser(userId);
       await this.notificationsService.sendBudgetAlert(userId, names.name(categoryId) ?? categoryId, percentNow);
     }
+  }
+
+  /** The budget that applies to a category this month and what is spent of it. */
+  private async budgetState(userId: string, month: string, categoryId: string): Promise<{ budget?: Budget; totalSpent: number }> {
+    const budgets = await this.budgetsRepository.find({
+      where: [
+        { userId, month, category: categoryId, isDeleted: false },
+        { userId, month: 'all', category: categoryId, isDeleted: false },
+      ],
+    });
+    const budget = budgets.find(b => b.month === month) ?? budgets[0];
+    if (!budget || budget.limit <= 0) return { budget, totalSpent: 0 };
+
+    const { start, end } = istMonthRange(month);
+    const expenses = await this.expensesRepository.find({
+      where: [
+        { userId, categoryId, isDeleted: false, date: Between(start, new Date(end.getTime() - 1)) },
+        { userId, categoryId: Like(`${categoryId}.%`), isDeleted: false, date: Between(start, new Date(end.getTime() - 1)) },
+      ],
+    });
+    return { budget, totalSpent: expenses.filter(isPersonalSpend).reduce((sum, exp) => sum + exp.amount, 0) };
   }
 }

@@ -296,9 +296,11 @@ describe('SyncService', () => {
     it('rolls back only the failing op and still applies the others', async () => {
       expenseRepo.findOne.mockResolvedValue(null);
       accountRepo.findOne.mockResolvedValue({ id: 'default_bank', userId: 'user-1' });
-      expenseRepo.save
-        .mockImplementationOnce(() => { throw new Error('duplicate key'); })
-        .mockImplementationOnce((e: any) => ({ ...e, id: 'id-2', updatedAt: new Date() }));
+      // The database refuses c1, whether it is written alone or with others.
+      expenseRepo.save.mockImplementation((e: any) => {
+        if ([e].flat().some((x: any) => x.clientId === 'c1')) throw new Error('duplicate key');
+        return e;
+      });
       const result = await service.processBatch('user-1', 'expense', [
         { clientId: 'c1', operationType: 'CREATE', clientVersion: 1, payload: { amount: 10, category: 'Food' } },
         { clientId: 'c2', operationType: 'CREATE', clientVersion: 1, payload: { amount: 20, category: 'Food' } },

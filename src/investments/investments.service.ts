@@ -4,6 +4,8 @@ import { Repository } from 'typeorm';
 import { Investment } from '../database/entities/investment.entity';
 import { CreateInvestmentDto } from './dto/create-investment.dto';
 import { UpdateInvestmentDto } from './dto/update-investment.dto';
+import { createOnce } from '../utils/create-once';
+import { istDateOf, istDaysUntil, toPaise } from '../utils/ledger';
 
 @Injectable()
 export class InvestmentsService {
@@ -19,6 +21,8 @@ export class InvestmentsService {
   ): number {
     const r = ratePercent / 400; // quarterly rate
     const n = months / 3;         // number of quarters
+    // No interest: what was paid in. The formula below divides by the rate.
+    if (r === 0) return toPaise(monthlyAmount * months);
     const maturity = monthlyAmount * (((1 + r) ** n - 1) / r) * (1 + r);
     return Math.round(maturity * 100) / 100;
   }
@@ -41,7 +45,10 @@ export class InvestmentsService {
       maturityDate: new Date(dto.maturityDate),
     });
 
-    return this.investmentsRepository.save(investment);
+    const { record } = await createOnce(this.investmentsRepository, 'investment', userId, dto.clientId, (m) =>
+      m.save(investment),
+    );
+    return record;
   }
 
   async findAll(userId: string): Promise<Investment[]> {
@@ -52,6 +59,13 @@ export class InvestmentsService {
   }
 
   async findOne(userId: string, id: string): Promise<Investment> {
+    const investment = await this.findOwned(userId, id);
+    if (investment.isDeleted) throw new NotFoundException('Investment not found');
+    return investment;
+  }
+
+  /** The user's investment, also when it is already deleted. */
+  private async findOwned(userId: string, id: string): Promise<Investment> {
     const investment = await this.investmentsRepository.findOne({ where: { id } });
     if (!investment) {
       throw new NotFoundException('Investment not found');
@@ -90,15 +104,17 @@ export class InvestmentsService {
     // Bump the version so offline clients accept this edit on their next pull.
     investment.version = (investment.version || 1) + 1;
 
-    if (dto.currentValue !== undefined) {
-      (investment as any).currentValue = dto.currentValue;
-      (investment as any).valueUpdatedAt = new Date();
+    // null clears the value: the investment is no longer tracked at a market price.
+    if (dto.currentValue !== undefined && dto.currentValue !== investment.currentValue) {
+      investment.currentValue = dto.currentValue;
+      investment.valueUpdatedAt = dto.currentValue === null ? null : new Date();
     }
     return this.investmentsRepository.save(investment);
   }
 
   async remove(userId: string, id: string): Promise<void> {
-    const investment = await this.findOne(userId, id);
+    const investment = await this.findOwned(userId, id);
+    if (investment.isDeleted) return;
     // Soft delete so the mobile app receives a tombstone on its next pull.
     investment.isDeleted = true;
     investment.version = (investment.version || 1) + 1;
@@ -113,33 +129,26 @@ export class InvestmentsService {
     const totalInvested = investments.reduce((sum, inv) => sum + inv.principal, 0);
     const totalMaturityValue = investments.reduce((sum, inv) => sum + inv.maturityAmount, 0);
 
-    const today = new Date();
-    today.setHours(0, 0, 0, 0);
-
     const upcomingMaturities = investments
-      .filter(inv => new Date(inv.maturityDate).getTime() >= today.getTime())
       .map(inv => {
-        const maturityDate = new Date(inv.maturityDate);
-        maturityDate.setHours(0, 0, 0, 0);
-        const diffTime = maturityDate.getTime() - today.getTime();
-        const daysRemaining = Math.ceil(diffTime / (1000 * 60 * 60 * 24));
-
+        const maturityDate = istDateOf(inv.maturityDate);
         return {
           id: inv.id,
           name: inv.name,
           maturityAmount: inv.maturityAmount,
-          maturityDate: inv.maturityDate.toISOString().substring(0, 10),
-          daysRemaining,
+          maturityDate,
+          daysRemaining: istDaysUntil(maturityDate),
           type: inv.type,
         };
-      });
+      })
+      .filter(inv => inv.daysRemaining >= 0);
 
     // Sort upcoming maturities by date ascending
     upcomingMaturities.sort((a, b) => new Date(a.maturityDate).getTime() - new Date(b.maturityDate).getTime());
 
     return {
-      totalInvested,
-      totalMaturityValue,
+      totalInvested: toPaise(totalInvested),
+      totalMaturityValue: toPaise(totalMaturityValue),
       upcomingMaturities: upcomingMaturities.slice(0, 5), // top 5
     };
   }

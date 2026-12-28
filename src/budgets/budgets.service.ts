@@ -10,7 +10,7 @@ import { LEGACY_CATEGORY_MAP } from '../categories/taxonomy.generated';
 import { istMonthOf, istMonthRange, isPersonalIncome, isPersonalSpend } from '../utils/ledger';
 import { carryInto, monthsBefore, safeToSpend } from './rollover';
 import { BillsService } from '../bills/bills.service';
-import { budgetParts, MAX_SPREAD_MONTHS } from '../utils/ledger';
+import { budgetParts, MAX_SPREAD_MONTHS, MONTH_REGEX, toPaise } from '../utils/ledger';
 
 @Injectable()
 export class BudgetsService {
@@ -103,7 +103,7 @@ export class BudgetsService {
   }
 
   async getStatus(userId: string, month: string) {
-    if (!/^\d{4}-\d{2}$/.test(month)) {
+    if (!MONTH_REGEX.test(month)) {
       throw new BadRequestException('Month must be in YYYY-MM format');
     }
 
@@ -150,7 +150,7 @@ export class BudgetsService {
 
     const budgetStatuses = budgets.map(budget => {
       const categoryId = normalizeBudgetKey(budget.category);
-      const spent = categorySpentMap.get(categoryId) ?? 0;
+      const spent = toPaise(categorySpentMap.get(categoryId) ?? 0);
       const base = everyMonth.get(categoryId);
       const rollover = Boolean(budget.rollover || base?.rollover);
       const carry = rollover
@@ -166,8 +166,8 @@ export class BudgetsService {
             (m) => history.get(`${m}|${categoryId}`) ?? 0,
           )
         : 0;
-      const available = budget.limit + carry;
-      const remaining = available - spent;
+      const available = toPaise(budget.limit + carry);
+      const remaining = toPaise(available - spent);
       const percentUsed = available > 0 ? (spent / available) * 100 : spent > 0 ? 100 : 0;
 
       let status: 'OK' | 'WARNING' | 'EXCEEDED' = 'OK';
@@ -201,7 +201,9 @@ export class BudgetsService {
     const daysLeft = isCurrent ? Math.max(0, Math.ceil((monthEnd.getTime() - now.getTime()) / 86_400_000)) : 0;
     const bills = isCurrent ? await this.bills.upcoming(userId, Math.max(daysLeft, 1), now) : [];
     const endDay = new Date(monthEnd.getTime() - 1).toISOString().substring(0, 10);
-    const upcomingBills = bills.filter((b) => b.dueDate <= endDay).reduce((t, b) => t + b.amount, 0);
+    // Overdue loans still have to be paid; money owed to the user is not a bill.
+    const upcomingBills = bills
+      .filter((b) => b.dueDate <= endDay && b.direction !== 'in').reduce((t, b) => t + b.amount, 0);
 
     const safe = safeToSpend({
       available: budgetStatuses.reduce((t, b) => t + b.available, 0),

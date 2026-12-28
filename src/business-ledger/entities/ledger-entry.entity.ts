@@ -6,6 +6,7 @@ import { moneyTransformer } from './money.transformer';
 @Entity('ledger_entries')
 @Index(['userId', 'partyId', 'date'])
 @Index(['invoiceId'])
+@Index('IDX_ledger_entries_user_client', ['userId', 'clientId'], { unique: true, where: '"clientId" IS NOT NULL' })
 export class LedgerEntry {
   @PrimaryColumn('varchar')
   id: string;
@@ -17,6 +18,10 @@ export class LedgerEntry {
 
   @Column()
   userId: string;
+
+  /** Id chosen by the client, so a repeated create is saved once. */
+  @Column({ type: 'varchar', nullable: true })
+  clientId: string | null;
 
   @Column()
   partyId: string;

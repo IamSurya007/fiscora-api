@@ -7,6 +7,8 @@ import { UpdateAccountDto } from './dto/update-account.dto';
 import { AccountType } from '../database/enums';
 import { ownAccountId } from './account-id.util';
 import { Expense } from '../database/entities/expense.entity';
+import { createDefaultAccount } from './default-account';
+import { createOnce } from '../utils/create-once';
 import { openingForTarget, recomputeBalances } from './account-balance';
 
 /**
@@ -26,31 +28,14 @@ export class AccountsService {
   ) {}
 
   async ensureDefaultAccount(userId: string): Promise<Account> {
-    let account = await this.accountsRepository.findOne({
+    const account = await this.accountsRepository.findOne({
       where: [
         { id: 'default_bank', userId },
         { clientId: 'default_bank', userId },
       ],
     });
 
-    if (!account) {
-      account = this.accountsRepository.create({
-        id: await ownAccountId(this.accountsRepository, userId, 'default_bank'),
-        clientId: 'default_bank',
-        userId,
-        name: 'Default Bank Account',
-        type: AccountType.BANK,
-        currentBalance: 0,
-        creditLimit: 0,
-        accountNumberLast4: '0000',
-        colorValue: 4280962800,
-        version: 1,
-        isDeleted: false,
-      });
-      account = await this.accountsRepository.save(account);
-    }
-
-    return account;
+    return account ?? createDefaultAccount(this.accountsRepository, userId);
   }
 
   async validateAccountExists(userId: string, accountId: string): Promise<boolean> {
@@ -73,9 +58,10 @@ export class AccountsService {
   }
 
   async create(userId: string, dto: CreateAccountDto): Promise<Account> {
+    const id = await ownAccountId(this.accountsRepository, userId, dto.id);
     const account = this.accountsRepository.create({
       ...dto,
-      id: await ownAccountId(this.accountsRepository, userId, dto.id),
+      id,
       userId,
       type: dto.type || AccountType.BANK,
       currentBalance: dto.currentBalance ?? 0,
@@ -88,7 +74,8 @@ export class AccountsService {
       isDeleted: false,
     });
 
-    return this.accountsRepository.save(account);
+    const { record } = await createOnce(this.accountsRepository, 'account', userId, dto.clientId, (m) => m.save(account));
+    return record;
   }
 
   async findAll(userId: string): Promise<Account[]> {
@@ -115,7 +102,6 @@ export class AccountsService {
     const account = await this.findOne(userId, id);
 
     if (dto.name !== undefined) account.name = dto.name;
-    if (dto.type !== undefined) account.type = dto.type;
     const typeChanged = dto.type !== undefined && dto.type !== account.type;
     if (typeChanged || dto.currentBalance !== undefined) {
       // "Set balance to X" moves the opening balance; the balance stays derived.
@@ -175,7 +161,8 @@ export class AccountsService {
   async restore(userId: string, id: string): Promise<{ account: Account; restoredTransactions: number }> {
     const restoredTransactions = await this.accountsRepository.manager.transaction(async (manager: EntityManager) => {
       // The same locks as sync, so a phone's upload can't interleave.
-      for (const type of ['account', 'expense']) {
+      // Transactions first: an upload of them may go on to create the default account.
+      for (const type of ['expense', 'account']) {
         await manager.query('SELECT pg_advisory_xact_lock(hashtext($1))', [`sync:${userId}:${type}`]);
       }
       const accounts = manager.getRepository(Account);

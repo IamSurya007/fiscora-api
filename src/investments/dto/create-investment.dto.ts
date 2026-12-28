@@ -1,8 +1,12 @@
 import { IsEnum, IsNotEmpty, IsNumber, IsOptional, IsString, Min, IsDateString, IsInt } from 'class-validator';
 import { Transform } from 'class-transformer';
 import { InvestmentType } from '../../database/enums';
+import { IsClientId } from '../../utils/create-once';
 
 export class CreateInvestmentDto {
+  @IsClientId()
+  clientId?: string;
+
   @IsEnum(InvestmentType)
   @IsOptional()
   type?: InvestmentType;

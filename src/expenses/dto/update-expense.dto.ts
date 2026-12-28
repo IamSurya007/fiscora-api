@@ -1,10 +1,10 @@
-import { IsEnum, IsNumber, IsOptional, IsString, MaxLength, Min, IsDateString, IsBoolean, IsIn, IsArray, ArrayMaxSize, ValidateNested, IsInt, Max } from 'class-validator';
+import { ValidateIf, IsEnum, IsNumber, IsOptional, IsString, MaxLength, Min, IsDateString, IsBoolean, IsIn, IsArray, ArrayMaxSize, ValidateNested, IsInt, Max } from 'class-validator';
 import { SplitLineDto } from './split-line.dto';
 import { Transform, Type } from 'class-transformer';
 import { PaymentMethod, ExpenseSource } from '../../database/enums';
 
 export class UpdateExpenseDto {
-  @IsOptional()
+  @ValidateIf((_o, v) => v !== undefined) // null is refused, not ignored
   @IsNumber()
   @Min(0.01)
   amount?: number;

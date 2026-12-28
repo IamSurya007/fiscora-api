@@ -1,13 +1,14 @@
 import { IsBoolean, IsEnum, IsNotEmpty, IsOptional, IsString, Matches, IsInt, Min, Max, ValidateIf, MaxLength } from 'class-validator';
 import { Transform } from 'class-transformer';
 import { ExpenseSource } from '../../database/enums';
+import { MONTH_REGEX } from '../../utils/ledger';
 
 export class QueryExpenseDto {
   /** Required unless `q` is given (a search spans all months). */
   @ValidateIf((o) => !o.q)
   @IsString()
   @IsNotEmpty()
-  @Matches(/^\d{4}-\d{2}$/, { message: 'Month must be in YYYY-MM format' })
+  @Matches(MONTH_REGEX, { message: 'Month must be in YYYY-MM format' })
   month: string;
 
   /** Free-text search over merchant, note and category, or an exact amount. */

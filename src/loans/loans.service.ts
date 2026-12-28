@@ -8,6 +8,8 @@ import { LoanType, LoanStatus } from '../database/enums';
 import { AddLoanRepaymentDto } from './dto/loan-repayment.dto';
 import { nextDueRow, normalizeRepayments, outstanding, toDateOnly } from './emi';
 import { randomUUID } from 'crypto';
+import { createOnce, lockUserRecords } from '../utils/create-once';
+import { istDateOf, istDaysUntil, toPaise } from '../utils/ledger';
 
 /**
  * After the repayment log changes: fully repaid -> PAID; a PAID loan that
@@ -32,12 +34,14 @@ export class LoansService {
       ...dto,
       userId,
       repaymentDate: dto.repaymentDate ? new Date(dto.repaymentDate) : null,
+      createdAt: dto.createdAt ? new Date(dto.createdAt) : undefined,
       isEmi: dto.isEmi ?? false,
       emiStartDate: dto.emiStartDate ? toDateOnly(dto.emiStartDate) : null,
       repayments: normalizeRepayments(dto.repayments),
     });
     if (loan.repayments?.length) loan.status = statusAfterRepayments(loan);
-    return this.loansRepository.save(loan);
+    const { record } = await createOnce(this.loansRepository, 'loan', userId, dto.clientId, (m) => m.save(loan));
+    return record;
   }
 
   async findAll(userId: string, type?: LoanType, status?: LoanStatus): Promise<Loan[]> {
@@ -55,7 +59,14 @@ export class LoansService {
   }
 
   async findOne(userId: string, id: string): Promise<Loan> {
-    const loan = await this.loansRepository.findOne({ where: { id } });
+    const loan = await this.findOwned(userId, id);
+    if (loan.isDeleted) throw new NotFoundException('Loan not found');
+    return loan;
+  }
+
+  /** The user's loan, also when it is already deleted. */
+  private async findOwned(userId: string, id: string, repo = this.loansRepository): Promise<Loan> {
+    const loan = await repo.findOne({ where: { id } });
     if (!loan) {
       throw new NotFoundException('Loan not found');
     }
@@ -75,6 +86,7 @@ export class LoansService {
     if (dto.repaymentDate !== undefined) {
       loan.repaymentDate = dto.repaymentDate ? new Date(dto.repaymentDate) : null;
     }
+    if (dto.createdAt) loan.createdAt = new Date(dto.createdAt);
     if (dto.status !== undefined) loan.status = dto.status;
     if (dto.notes !== undefined) loan.notes = dto.notes;
     if (dto.interestRate !== undefined) loan.interestRate = dto.interestRate;
@@ -96,20 +108,28 @@ export class LoansService {
     return this.loansRepository.save(loan);
   }
 
-  /** Appends one repayment to the loan's log and updates its status. */
+  /**
+   * Appends one repayment to the loan's log and updates its status. Sending
+   * the same repayment id again changes nothing, and two repayments logged at
+   * once are both kept.
+   */
   async addRepayment(userId: string, id: string, dto: AddLoanRepaymentDto): Promise<Loan> {
-    const loan = await this.findOne(userId, id);
-    loan.repayments = [
-      ...normalizeRepayments(loan.repayments),
-      ...normalizeRepayments([{ ...dto, id: dto.id || randomUUID() }]),
-    ];
-    loan.status = statusAfterRepayments(loan);
-    loan.version = (loan.version || 1) + 1;
-    return this.loansRepository.save(loan);
+    return this.loansRepository.manager.transaction(async (m) => {
+      await lockUserRecords(m, userId, 'loan');
+      const loan = await this.findOwned(userId, id, m.getRepository(Loan));
+      if (loan.isDeleted) throw new NotFoundException('Loan not found');
+      const log = normalizeRepayments(loan.repayments);
+      if (dto.id && log.some((r) => r.id === dto.id)) return loan;
+      loan.repayments = [...log, ...normalizeRepayments([{ ...dto, id: dto.id || randomUUID() }])];
+      loan.status = statusAfterRepayments(loan);
+      loan.version = (loan.version || 1) + 1;
+      return m.save(loan);
+    });
   }
 
   async remove(userId: string, id: string): Promise<void> {
-    const loan = await this.findOne(userId, id);
+    const loan = await this.findOwned(userId, id);
+    if (loan.isDeleted) return;
     // Soft delete so the mobile app receives a tombstone on its next pull.
     loan.isDeleted = true;
     loan.version = (loan.version || 1) + 1;
@@ -129,9 +149,6 @@ export class LoansService {
     let totalToReceive = 0;
     const upcomingRepayments: any[] = [];
 
-    const today = new Date();
-    today.setHours(0, 0, 0, 0);
-
     for (const loan of activeLoans) {
       const left = Math.max(0, outstanding(loan));
       if (loan.type === LoanType.TAKEN) {
@@ -142,28 +159,22 @@ export class LoansService {
 
       const nextEmi = loan.isEmi ? nextDueRow(loan) : null;
       if (nextEmi) {
-        const due = new Date(`${nextEmi.dueDate}T00:00:00`);
-        const daysRemaining = Math.ceil((due.getTime() - today.getTime()) / (1000 * 60 * 60 * 24));
         upcomingRepayments.push({
           id: loan.id,
           name: loan.name,
           total: nextEmi.emi,
           repaymentDate: nextEmi.dueDate,
-          daysRemaining,
+          daysRemaining: istDaysUntil(nextEmi.dueDate),
           type: loan.type,
         });
       } else if (loan.repaymentDate) {
-        const repayment = new Date(loan.repaymentDate);
-        repayment.setHours(0, 0, 0, 0);
-        const diffTime = repayment.getTime() - today.getTime();
-        const daysRemaining = Math.ceil(diffTime / (1000 * 60 * 60 * 24));
-
+        const repaymentDate = istDateOf(loan.repaymentDate);
         upcomingRepayments.push({
           id: loan.id,
           name: loan.name,
           total: loan.total,
-          repaymentDate: loan.repaymentDate.toISOString().substring(0, 10),
-          daysRemaining,
+          repaymentDate,
+          daysRemaining: istDaysUntil(repaymentDate),
           type: loan.type,
         });
       }
@@ -173,9 +184,9 @@ export class LoansService {
     upcomingRepayments.sort((a, b) => new Date(a.repaymentDate).getTime() - new Date(b.repaymentDate).getTime());
 
     return {
-      totalOwed,
-      totalToReceive,
-      netPosition: totalToReceive - totalOwed,
+      totalOwed: toPaise(totalOwed),
+      totalToReceive: toPaise(totalToReceive),
+      netPosition: toPaise(totalToReceive - totalOwed),
       upcomingRepayments: upcomingRepayments.slice(0, 5), // return top 5
     };
   }

@@ -1,8 +1,12 @@
 import { IsEnum, IsNotEmpty, IsNumber, IsOptional, IsString, MaxLength, Min, IsInt, Max, IsIn } from 'class-validator';
 import { Transform } from 'class-transformer';
 import { AccountType } from '../../database/enums';
+import { IsClientId } from '../../utils/create-once';
 
 export class CreateAccountDto {
+  @IsClientId()
+  clientId?: string;
+
   @IsOptional()
   @IsString()
   id?: string;

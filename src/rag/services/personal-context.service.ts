@@ -20,6 +20,13 @@ export const PURCHASE_DAYS = 7;
 const MAX_PURCHASES = 50;
 
 const inr = (n: number) => `₹${Math.round(n).toLocaleString('en-IN')}`;
+/**
+ * Names and notes come from shops, banks and imports. Keep each one short, on
+ * its own line and without the marks that separate the parts of the prompt, so
+ * text inside a name cannot pass for a new section or a question.
+ */
+const plain = (text: string | null | undefined, max = 60) =>
+  (text ?? '').replace(/[\s<>[\]{}|:=]+/g, ' ').trim().slice(0, max);
 /** IST calendar day: users are in India, the server runs in UTC. */
 const day = (d: Date | string | null | undefined) => (d ? istDateOf(d) : null);
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -46,7 +53,7 @@ export function installmentsPaid(start: Date, now: Date, durationMonths: number)
 export function describeLoan(loan: Loan, index: number, now: Date): string {
   const direction = loan.type === LoanType.TAKEN ? 'borrowed — you owe' : 'lent — owed to you';
   const parts = [
-    `L${index}. ${loan.name} (${direction})`,
+    `L${index}. ${plain(loan.name)} (${direction})`,
     `principal ${inr(loan.principal)}`,
     `total to repay ${inr(loan.total)}`,
   ];
@@ -72,14 +79,14 @@ export function describeLoan(loan: Loan, index: number, now: Date): string {
     parts.push('no repayment date set');
   }
   parts.push(`status ${loan.status}`);
-  if (loan.notes) parts.push(`notes: "${loan.notes.replace(/\s+/g, ' ').slice(0, 120)}"`);
+  if (loan.notes) parts.push(`notes: "${plain(loan.notes, 120)}"`);
   return `- ${parts.join('; ')}`;
 }
 
 export function describeInvestment(inv: Investment, index: number, now: Date): string {
   const start = new Date(inv.startDate);
   const maturity = new Date(inv.maturityDate);
-  const parts = [`I${index}. ${inv.name} (${inv.type}${inv.institution ? `, ${inv.institution}` : ''})`];
+  const parts = [`I${index}. ${plain(inv.name)} (${inv.type}${inv.institution ? `, ${plain(inv.institution)}` : ''})`];
 
   const recurring = inv.type === InvestmentType.RD || inv.type === InvestmentType.SIP;
   if (recurring && inv.monthlyAmount > 0) {
@@ -163,9 +170,9 @@ export class PersonalContextService {
         .map((c) => {
           const subs = (c.subcategories || [])
             .slice(0, 3)
-            .map((sc) => `${sc.subcategory} ${inr(sc.total)}`)
+            .map((sc) => `${plain(sc.subcategory)} ${inr(sc.total)}`)
             .join(', ');
-          return `${c.category}: ${inr(c.total)}${subs ? ` (${subs})` : ''}`;
+          return `${plain(c.category)}: ${inr(c.total)}${subs ? ` (${subs})` : ''}`;
         })
         .join('; ');
       const label = s.month === currentMonth ? `${s.month} (month to date, up to ${day(now)})` : s.month;
@@ -195,8 +202,8 @@ export class PersonalContextService {
     });
     const purchases = days.slice(0, PURCHASE_DAYS).flatMap((d) =>
       d.items.map((e) => {
-        const merchant = e.merchant?.replace(/\s+/g, ' ').trim().slice(0, 60);
-        return `- ${d.date}: ${inr(e.amount)} ${e.category}${merchant ? ` at ${merchant}` : ''}`;
+        const merchant = plain(e.merchant);
+        return `- ${d.date}: ${inr(e.amount)} ${plain(e.category)}${merchant ? ` at ${merchant}` : ''}`;
       }),
     );
     const out = [
@@ -280,9 +287,9 @@ export class PersonalContextService {
       const limit = a.type === 'credit_card' && a.creditLimit ? `, credit limit ${inr(a.creditLimit)}` : '';
       // A card's balance is money owed, not money the user has.
       if (a.type === 'credit_card') {
-        return `- ${a.name}${last4} (credit card): outstanding owed ${inr(a.currentBalance)}${limit}`;
+        return `- ${plain(a.name)}${last4} (credit card): outstanding owed ${inr(a.currentBalance)}${limit}`;
       }
-      return `- ${a.name}${last4} (${a.type}): balance ${inr(a.currentBalance)}`;
+      return `- ${plain(a.name)}${last4} (${a.type}): balance ${inr(a.currentBalance)}`;
     });
     return ['Accounts (as tracked in the app; credit card amounts are debt, not available money):', ...lines].join('\n');
   }

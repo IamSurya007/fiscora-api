@@ -1,0 +1,8 @@
+{
+  "name": "fiscora-api-evals",
+  "private": true,
+  "description": "Throwaway Postgres for the database evals. Kept apart so the API's own install and image never download it.",
+  "devDependencies": {
+    "embedded-postgres": "17.12.0-beta.19"
+  }
+}

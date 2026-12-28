@@ -13,6 +13,7 @@ function repo(rows: any[] = []) {
     create: jest.fn((x: any) => x),
     save: jest.fn(async (x: any) => x),
     delete: jest.fn(async () => ({})),
+    manager: { save: jest.fn(async (x: any) => x) },
   };
 }
 
@@ -29,6 +30,8 @@ function setup(opts: { gstin?: string | null; maxSerial?: number | null; partyGs
   const users = repo([{ id: 'u1', name: 'Surya' }]);
   const saved: any[] = [];
   const manager = {
+    query: jest.fn(async () => []),
+    findOne: jest.fn(async (_entity: any, opts: any) => invoices.findOne(opts)),
     createQueryBuilder: jest.fn(() => ({
       select: () => ({ where: () => ({ getRawOne: async () => ({ max: opts.maxSerial ?? null }) }) }),
     })),
