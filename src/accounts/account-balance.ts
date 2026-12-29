@@ -76,7 +76,13 @@ export async function recomputeBalances(
     for (const a of changed) {
       await accounts.update(
         { id: a.id },
-        { openingBalance: a.openingBalance, currentBalance: a.currentBalance },
+        {
+          openingBalance: a.openingBalance,
+          currentBalance: a.currentBalance,
+          // For a removed account this is when it was removed, which decides
+          // what a restore brings back. An update would set it to now.
+          ...(a.isDeleted && { updatedAt: a.updatedAt }),
+        },
       );
     }
   }

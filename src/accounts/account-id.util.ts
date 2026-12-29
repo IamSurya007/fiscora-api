@@ -9,6 +9,8 @@ import { Account } from '../database/entities/account.entity';
  * another user would move that user's account to the caller. Keep the requested
  * id only when it is free or already the caller's; otherwise use a fresh UUID
  * (callers keep the client's id in `clientId`, which every lookup also checks).
+ * An account the caller removed also keeps its id: saving over it would lose
+ * its name, digits and balance, and it could not be restored.
  */
 export async function ownAccountId(
   repo: Repository<Account>,
@@ -18,7 +20,9 @@ export async function ownAccountId(
   if (!requestedId) return randomUUID();
   const holder = await repo.findOne({
     where: { id: requestedId },
-    select: { id: true, userId: true },
+    select: { id: true, userId: true, isDeleted: true },
   });
-  return !holder || holder.userId === userId ? requestedId : randomUUID();
+  return !holder || (holder.userId === userId && !holder.isDeleted)
+    ? requestedId
+    : randomUUID();
 }

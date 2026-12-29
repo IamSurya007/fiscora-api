@@ -5,6 +5,9 @@
  *   npm --prefix test/evals ci   (once; downloads the Postgres binaries)
  *   npm run test:evals
  */
+// Date columns hold no zone; in UTC the app and the database agree on them.
+process.env.TZ = 'UTC';
+
 module.exports = {
   rootDir: '../..',
   roots: ['<rootDir>/test/evals'],
