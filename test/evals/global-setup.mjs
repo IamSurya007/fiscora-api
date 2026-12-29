@@ -34,6 +34,7 @@ export default async function setup() {
   await pg.start();
   globalThis.__EVAL_PG__ = pg;
   globalThis.__EVAL_DIR__ = dir;
+  globalThis.__EVAL_HOME__ = process.cwd();
   process.env.EVAL_CWD = join(dir, 'cwd');
   process.env.EVAL_PG_PORT = String(port);
 }

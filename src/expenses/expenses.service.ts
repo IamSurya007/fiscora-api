@@ -9,7 +9,7 @@ import { UpdateExpenseDto } from './dto/update-expense.dto';
 import { QueryExpenseDto } from './dto/query-expense.dto';
 import { NotificationsService } from '../notifications/notifications.service';
 import { currentIstMonth, istDateOf, istDayStart, istMonthOf, istMonthRange, isPersonalIncome, isPersonalSpend, LedgerEntry, defaultScopeFor, MONTH_REGEX, toPaise } from '../utils/ledger';
-import { createDefaultAccount } from '../accounts/default-account';
+import { accountForUnassigned, createDefaultAccount, DEFAULT_ACCOUNT } from '../accounts/default-account';
 import { createOnce } from '../utils/create-once';
 import { CategoriesService } from '../categories/categories.service';
 import { resolveLegacyCategory } from '../categories/category-resolver';
@@ -50,6 +50,12 @@ export class ExpensesService {
     transferAccountId?: string | null,
   ): Promise<string | null> {
     if (!transferAccountId) return null;
+    if (transferAccountId.trim() === DEFAULT_ACCOUNT) {
+      // Another account may stand in for it on a transaction that names none,
+      // but a transfer must not land in an account the user did not choose.
+      const account = await createDefaultAccount(this.accountsRepository, userId);
+      if (account.isDeleted) throw new BadRequestException('The account this transfer goes to was removed');
+    }
     const to = await this.validateAndGetAccountId(userId, transferAccountId);
     if (to === fromAccountId) {
       throw new BadRequestException('A transfer needs two different accounts');
@@ -58,7 +64,7 @@ export class ExpensesService {
   }
 
   private async validateAndGetAccountId(userId: string, accountId?: string): Promise<string> {
-    const targetId = accountId && accountId.trim() !== '' ? accountId.trim() : 'default_bank';
+    const targetId = accountId && accountId.trim() !== '' ? accountId.trim() : DEFAULT_ACCOUNT;
 
     const account = await this.accountsRepository.findOne({
       where: [
@@ -72,8 +78,8 @@ export class ExpensesService {
       return account.clientId ?? account.id;
     }
 
-    if (targetId === 'default_bank') {
-      const account = await createDefaultAccount(this.accountsRepository, userId, { mustBeLive: true });
+    if (targetId === DEFAULT_ACCOUNT) {
+      const account = await accountForUnassigned(this.accountsRepository, userId);
       return account.clientId ?? account.id;
     }
 
@@ -200,7 +206,8 @@ export class ExpensesService {
     const expense = await this.findOne(userId, id);
     const before = { accountId: expense.accountId, amount: expense.amount, transferAccountId: expense.transferAccountId };
 
-    if (dto.accountId !== undefined) {
+    // Sent back unchanged, it stays where it is, also when that account was removed.
+    if (dto.accountId !== undefined && (dto.accountId?.trim() || DEFAULT_ACCOUNT) !== expense.accountId) {
       expense.accountId = await this.validateAndGetAccountId(userId, dto.accountId);
     }
     if (dto.isCountedAsSpend !== undefined) expense.isCountedAsSpend = dto.isCountedAsSpend;
@@ -220,7 +227,11 @@ export class ExpensesService {
       expense.subcategoryId = ids.subcategoryId;
     }
     if (dto.transferAccountId !== undefined) {
-      expense.transferAccountId = await this.validateTransferTarget(userId, expense.accountId, dto.transferAccountId);
+      if (!dto.transferAccountId || dto.transferAccountId !== expense.transferAccountId) {
+        expense.transferAccountId = await this.validateTransferTarget(userId, expense.accountId, dto.transferAccountId);
+      } else if (expense.transferAccountId === expense.accountId) {
+        throw new BadRequestException('A transfer needs two different accounts');
+      }
       if (expense.transferAccountId) Object.assign(expense, TRANSFER_CATEGORY);
     }
     if (dto.scope !== undefined) expense.scope = dto.scope;

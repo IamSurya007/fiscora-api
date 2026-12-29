@@ -1,6 +1,6 @@
 import { Injectable, NotFoundException, ForbiddenException } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { EntityManager, In, MoreThanOrEqual, Repository } from 'typeorm';
+import { And, EntityManager, FindOptionsWhere, In, LessThan, MoreThan, MoreThanOrEqual, Repository } from 'typeorm';
 import { Account } from '../database/entities/account.entity';
 import { CreateAccountDto } from './dto/create-account.dto';
 import { UpdateAccountDto } from './dto/update-account.dto';
@@ -149,6 +149,7 @@ export class AccountsService {
         type: account.type,
         removedAt: account.updatedAt,
         transactionCount: await this.expensesRepository.count({ where: this.deletedWith(account) }),
+        recordedSince: await this.recordedSince(account),
       })),
     );
   }
@@ -172,7 +173,11 @@ export class AccountsService {
 
       const now = new Date();
       const bump = { isDeleted: false, updatedAt: now, version: () => '"version" + 1' };
+      // All of them, also with another live account under the same client id:
+      // once this one is off the removed list nobody could bring back the rest.
       const expenses = await manager.getRepository(Expense).update(this.deletedWith(account), bump);
+      const twins = await this.liveTwins(accounts, account);
+      if (twins.length) await this.separate(manager, account, twins, now);
       await accounts.update({ id: account.id, userId }, bump);
       return expenses.affected ?? 0;
     });
@@ -180,11 +185,71 @@ export class AccountsService {
     return { account: await this.findOne(userId, id), restoredTransactions };
   }
 
-  private deletedWith(account: Account) {
+  /**
+   * Other live accounts that transactions on the removed [account] also match,
+   * oldest first. Earlier versions made a second "default_bank" account after
+   * the first was removed, or two at once; with both live, each would count
+   * the same transactions.
+   */
+  private async liveTwins(accounts: Repository<Account>, account: Account): Promise<Account[]> {
+    const ids = In(this.idsOf(account));
+    const { userId } = account;
+    const matches = await accounts.find({
+      where: [
+        { userId, isDeleted: false, clientId: ids },
+        { userId, isDeleted: false, id: ids },
+      ],
+      order: { createdAt: 'ASC' },
+    });
+    return matches.filter((a) => a.id !== account.id);
+  }
+
+  /**
+   * Gives accounts that share a client id one each, and shares their
+   * transactions out by date: an account's are those made from when it was
+   * created until the next one was. The removed account moves to its own id,
+   * because phones already show a live one under the shared id, unless that
+   * text is the removed account's own id: then the live ones move.
+   */
+  private async separate(manager: EntityManager, removed: Account, twins: Account[], now: Date) {
+    const all = [removed, ...twins].sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime());
+    const shared = In(this.idsOf(removed));
+    const change = { updatedAt: now, version: () => '"version" + 1' };
+    const expenses = manager.getRepository(Expense);
+    const movers = twins.some((t) => this.idsOf(t).includes(removed.id)) ? twins : [removed];
+    for (const mover of movers) {
+      const at = all.indexOf(mover);
+      const made = [
+        ...(at > 0 ? [MoreThanOrEqual(mover.createdAt)] : []),
+        ...(at < all.length - 1 ? [LessThan(all[at + 1].createdAt)] : []),
+      ];
+      const where = { userId: removed.userId, isDeleted: false, createdAt: And(...made) };
+      await expenses.update({ ...where, accountId: shared }, { ...change, accountId: mover.id });
+      await expenses.update({ ...where, transferAccountId: shared }, { ...change, transferAccountId: mover.id });
+      await manager.getRepository(Account).update({ id: mover.id, userId: mover.userId }, { ...change, clientId: mover.id });
+    }
+  }
+
+  /**
+   * Transactions recorded after the account was removed, such as by a phone
+   * that had not heard of it. They count as spending but are in no balance.
+   */
+  private async recordedSince(account: Account): Promise<number> {
+    if ((await this.liveTwins(this.accountsRepository, account)).length) return 0;
+    const where = { userId: account.userId, isDeleted: false, createdAt: MoreThan(account.updatedAt) };
+    const ids = In(this.idsOf(account));
+    return this.expensesRepository.count({ where: [{ ...where, accountId: ids }, { ...where, transferAccountId: ids }] });
+  }
+
+  private idsOf(account: Account): string[] {
+    return [account.id, account.clientId].filter((x): x is string => !!x);
+  }
+
+  private deletedWith(account: Account): FindOptionsWhere<Expense> {
     return {
       userId: account.userId,
       isDeleted: true,
-      accountId: In([account.id, account.clientId].filter((x): x is string => !!x)),
+      accountId: In(this.idsOf(account)),
       updatedAt: MoreThanOrEqual(new Date(account.updatedAt.getTime() - DELETED_WITH_ACCOUNT_MS)),
     };
   }
